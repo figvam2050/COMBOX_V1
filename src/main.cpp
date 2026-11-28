@@ -133,7 +133,7 @@ static uint16_t modbus_crc16(const volatile uint8_t *data, uint16_t len) {
 // Max-cell charge taper thresholds per profile:
 // 54.0 V Vision (DIP1=OFF, DIP2=OFF): taper 3.450..3.560 V, re-enable < 3.330 V
 // 53.2 V Victron (DIP2=ON): taper 3.440..3.560 V, re-enable < 3.330 V
-// 51.0 V Float (DIP1=ON, DIP2=OFF): taper 3.380..3.420 V, re-enable < 3.310 V
+// 51.0 V Float (DIP1=ON, DIP2=OFF): taper 3.380..3.420 V, re-enable < 3.330 V
 #define CELL_TAPER_START_MV 3450
 #define CELL_CHARGE_STOP_MV 3560
 #define CELL_CHARGE_REENABLE_MV 3330
@@ -142,7 +142,7 @@ static uint16_t modbus_crc16(const volatile uint8_t *data, uint16_t len) {
 #define CELL_CHARGE_REENABLE_MV_VICTRON 3330
 #define CELL_TAPER_START_MV_DIP90 3380
 #define CELL_CHARGE_STOP_MV_DIP90 3420
-#define CELL_CHARGE_REENABLE_MV_DIP90 3310
+#define CELL_CHARGE_REENABLE_MV_DIP90 3330
 
 // BMS hardware Cell OV Release hysteresis (matches BMS_TOOLS 3.400V + 20mV margin):
 // When a pack trips hardware OV (0x0002 or >=3650mV), BMS hardware charge FET stays
@@ -1555,9 +1555,13 @@ static bool bms_parse_response(uint8_t expected_addr) {
   uint16_t charge_protect_mask = 0x6593;
   if (reg_protect & charge_protect_mask)
     pack_charge_ok = false;
-  // 0x1000 is Standby / Full Latch: treated as charge inhibit when cell is >= profile re-enable floor
-  // (3330 mV in 54.0V / 53.2V modes, 3310 mV in 51.0V Float mode)
-  uint16_t standby_cell_thresh_mv = profile_charge_reenable_mv;
+  // 0x1000 is Standby / Full Latch: treated as charge inhibit ONLY when cell is near full
+  // (>= 3520 mV in 54.0V mode, >= 3480 mV in 53.2V Victron mode, or >= 3380 mV in 51.0V Float mode).
+  // Must stay above LiFePO4 resting OCV plateau (~3.33 V) to avoid charge deadlock at 70-85% SOC.
+  uint16_t standby_cell_thresh_mv =
+      dip_is_float_profile(dip_applied_code)
+          ? 3380
+          : (dip_is_victron_profile(dip_applied_code) ? 3480 : 3520);
   bool is_bal = bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0);
   bool standby_zero_current = ((reg_status & 0x0001U) == 0U) &&
                               (raw_current >= -50 && raw_current <= 50);
