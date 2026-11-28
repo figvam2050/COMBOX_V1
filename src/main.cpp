@@ -131,18 +131,18 @@ static uint16_t modbus_crc16(const volatile uint8_t *data, uint16_t len) {
 #define DISCHARGE_VOLTAGE_LIMIT_X10 450
 
 // Max-cell charge taper thresholds per profile:
-// 54.0 V Vision (DIP1=OFF, DIP2=OFF): taper 3.450..3.600 V, re-enable < 3.550 V
-// 53.2 V Victron (DIP2=ON): taper 3.440..3.560 V, re-enable < 3.500 V
-// 51.0 V Float (DIP1=ON, DIP2=OFF): taper 3.380..3.420 V, re-enable < 3.380 V
+// 54.0 V Vision (DIP1=OFF, DIP2=OFF): taper 3.450..3.560 V, re-enable < 3.330 V
+// 53.2 V Victron (DIP2=ON): taper 3.440..3.560 V, re-enable < 3.330 V
+// 51.0 V Float (DIP1=ON, DIP2=OFF): taper 3.380..3.420 V, re-enable < 3.310 V
 #define CELL_TAPER_START_MV 3450
-#define CELL_CHARGE_STOP_MV 3600
-#define CELL_CHARGE_REENABLE_MV 3550
+#define CELL_CHARGE_STOP_MV 3560
+#define CELL_CHARGE_REENABLE_MV 3330
 #define CELL_TAPER_START_MV_VICTRON 3440
 #define CELL_CHARGE_STOP_MV_VICTRON 3560
-#define CELL_CHARGE_REENABLE_MV_VICTRON 3500
+#define CELL_CHARGE_REENABLE_MV_VICTRON 3330
 #define CELL_TAPER_START_MV_DIP90 3380
 #define CELL_CHARGE_STOP_MV_DIP90 3420
-#define CELL_CHARGE_REENABLE_MV_DIP90 3380
+#define CELL_CHARGE_REENABLE_MV_DIP90 3310
 
 // BMS hardware Cell OV Release hysteresis (matches BMS_TOOLS 3.400V + 20mV margin):
 // When a pack trips hardware OV (0x0002 or >=3650mV), BMS hardware charge FET stays
@@ -1555,12 +1555,9 @@ static bool bms_parse_response(uint8_t expected_addr) {
   uint16_t charge_protect_mask = 0x6593;
   if (reg_protect & charge_protect_mask)
     pack_charge_ok = false;
-  // 0x1000 is Standby / Full Latch: treated as charge inhibit when cell is near full
-  // (>= 3520 mV in 54.0V mode, >= 3480 mV in 53.2V Victron mode, or >= 3380 mV in 51.0V Float mode)
-  uint16_t standby_cell_thresh_mv =
-      dip_is_float_profile(dip_applied_code)
-          ? 3380
-          : (dip_is_victron_profile(dip_applied_code) ? 3480 : 3520);
+  // 0x1000 is Standby / Full Latch: treated as charge inhibit when cell is >= profile re-enable floor
+  // (3330 mV in 54.0V / 53.2V modes, 3310 mV in 51.0V Float mode)
+  uint16_t standby_cell_thresh_mv = profile_charge_reenable_mv;
   bool is_bal = bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0);
   bool standby_zero_current = ((reg_status & 0x0001U) == 0U) &&
                               (raw_current >= -50 && raw_current <= 50);
@@ -2490,10 +2487,7 @@ static void bms_aggregate_data(void) {
   bool forced = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
 
   // Multi-pack Standby state machine with robust anti-hunting hysteresis:
-  uint16_t standby_reenable_mv =
-      dip_is_float_profile(dip_applied_code)
-          ? 3380
-          : (dip_is_victron_profile(dip_applied_code) ? 3480 : 3520);
+  uint16_t standby_reenable_mv = profile_charge_reenable_mv;
   float standby_release_a = forced ? 1.5f : 10.0f;
   bool discharge_exit = bms_is_discharging(standby_release_a);
   if (effective_packs > 0 && charge_packs == 0 && !discharge_exit) {
@@ -2531,7 +2525,7 @@ static void bms_aggregate_data(void) {
     if (dip_is_victron_profile(dip_applied_code)) {
       swing_high_cvl = CHARGE_VOLTAGE_LIMIT_VICTRON;    // 53.2 V
       swing_low_cvl = CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD;  // 52.2 V
-      swing_stop_mv = 3550;
+      swing_stop_mv = 3540;
       swing_reenable_mv = 3460;
     } else if (dip_is_float_profile(dip_applied_code)) {
       swing_high_cvl = CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD; // 52.2 V
@@ -2539,10 +2533,10 @@ static void bms_aggregate_data(void) {
       swing_stop_mv = 3480;
       swing_reenable_mv = 3420;
     } else {
-      swing_high_cvl = CHARGE_VOLTAGE_LIMIT_VISION;     // 54.0 V
+      swing_high_cvl = CHARGE_VOLTAGE_LIMIT_VICTRON;    // 53.2 V (caps overshoot below 3.60 V/cell)
       swing_low_cvl = CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD;  // 52.2 V
-      swing_stop_mv = 3580;
-      swing_reenable_mv = 3480;
+      swing_stop_mv = 3540;
+      swing_reenable_mv = 3460;
     }
 
     if (!bal_swing_discharge_phase) {
@@ -2874,18 +2868,18 @@ static void send_all_frames(void) {
   uint8_t can_soc = bms_soc;
   if (discharge_current_limit == 0 || bank_sc_protect) {
     can_soc = 0;
+  } else if (charge_temp_inhibit) {
+    // Failsafe: Deye off-grid ignores CCL=0. Force SOC=100 during charge or idle (bms_current < +1.0 A)
+    // so Deye stops charging cold battery (< +2°C) even during balancing/DIP5.
+    // During active discharge (bms_current >= +1.0 A), report real OCV-SOC for runtime prediction.
+    if (!bms_is_discharging(1.0f)) {
+      can_soc = 100;
+    }
   } else if (bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0)) {
     // During active balance session: protect inverter from jumping to Standby on SOC=100.
     // Retain cell-based OCV calculation, capped at 98% until session completes successfully.
     if (can_soc > 98)
       can_soc = 98;
-  } else if (charge_temp_inhibit) {
-    // Failsafe: Deye off-grid ignores CCL=0. Force SOC=100 during charge or idle (bms_current < +1.0 A)
-    // so Deye stops charging cold battery (< +2°C). During active discharge (bms_current >= +1.0 A),
-    // report real OCV-SOC so inverter can accurately predict backup runtime for the house.
-    if (!bms_is_discharging(1.0f)) {
-      can_soc = 100;
-    }
   } else if (charge_cell_ov_inhibit || (bms_soc >= 99 && charge_current_limit == 0)) {
     can_soc = 100;
   } else if (bank_low_capacity_warn && can_soc > 5) {
@@ -3197,11 +3191,20 @@ static void dip_charge_profile_apply(uint8_t code) {
                                             : CHARGE_CURRENT_LIMIT_PER_PACK_X10;
   if (code & DIP_FORCED_BALANCE_MASK) {
     if (!bal_swing_discharge_phase) {
-      charge_voltage_limit = dip_is_float_profile(code) ? CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD
-                                                        : profile_charge_voltage_limit;
+      charge_voltage_limit =
+          dip_is_float_profile(code)
+              ? CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD
+              : (profile_charge_voltage_limit > CHARGE_VOLTAGE_LIMIT_VICTRON
+                     ? CHARGE_VOLTAGE_LIMIT_VICTRON
+                     : profile_charge_voltage_limit);
     }
   } else if (!(bal_session_active && bal_float_hold)) {
     charge_voltage_limit = profile_charge_voltage_limit;
+  }
+  if (!bal_session_active && !(code & DIP_FORCED_BALANCE_MASK)) {
+    calc_taper_start_mv = profile_taper_start_mv;
+    calc_charge_stop_mv = profile_charge_stop_mv;
+    calc_charge_reenable_mv = profile_charge_reenable_mv;
   }
   dip_applied_code = code;
   pcs_mode_apply(code);       // DIP3: mirror (OFF) vs inverter bridge (ON)
