@@ -519,6 +519,12 @@ static uint8_t can_dy_a4 = 0, can_dy_a5 = 0, can_dy_e6 = 0;
 static uint8_t sweep_dy_p0 = 0, sweep_dy_p1 = 0, sweep_dy_p2 = 0, sweep_dy_p3 = 0;
 static uint8_t sweep_dy_a4 = 0, sweep_dy_a5 = 0, sweep_dy_e6 = 0;
 
+#ifdef ALARM_TEST_MODE
+static uint8_t alarm_test_code = 0;          // DIP1..4 (0..15)
+static uint8_t alarm_test_applied_raw = 0xFF; // Last applied raw DIP1..5 bitmask
+static bool alarm_test_use_pylon = false;    // DIP5: false=DY001, true=PYLON
+#endif
+
 // Multi-pack debounce (Q21): tolerate 10-20% RS485 packet loss without flapping limits
 static uint8_t pack_miss_count[16] = {0};
 static uint16_t pack_ever_seen_mask = 0;
@@ -1824,6 +1830,23 @@ static uint16_t calculate_discharge_limit(uint8_t pack_count) {
 // - Solid ON = 51.0 V Float option (DIP1 ON when DIP2 OFF)
 // - OFF = 54.0 V (Vision) / 53.2 V (Victron DIP2) normal operation.
 static void balance_led_tick(uint32_t now) {
+#ifdef ALARM_TEST_MODE
+  // During 1.0 s DIP switch settling: fast blink; when scenario 1..15 is active: 2 Hz blink; code 0: OFF.
+  if (dip_applied_code == 0xFF || alarm_test_applied_raw != dip_last_code) {
+    if ((now / 80U) & 1U)
+      gpio_bit_set(LED1_DEBUG_PORT, LED1_DEBUG_PIN);
+    else
+      gpio_bit_reset(LED1_DEBUG_PORT, LED1_DEBUG_PIN);
+  } else if (alarm_test_code != 0U) {
+    if ((now / 250U) & 1U)
+      gpio_bit_set(LED1_DEBUG_PORT, LED1_DEBUG_PIN);
+    else
+      gpio_bit_reset(LED1_DEBUG_PORT, LED1_DEBUG_PIN);
+  } else {
+    gpio_bit_reset(LED1_DEBUG_PORT, LED1_DEBUG_PIN);
+  }
+  return;
+#endif
   static bool on = false;
   static uint32_t last_toggle = 0;
   static uint8_t blink_step = 0;
@@ -2512,6 +2535,284 @@ static void send_deye_per_pack_frames(void) {
 }
 #endif
 
+#ifdef ALARM_TEST_MODE
+static void send_all_frames(void) {
+  if (alarm_test_code == 15U)
+    return; // Scenario 15: CAN Comm Loss (silent bus for F20/F58 verification)
+
+  gpio_bit_set(LED_PCSCAN_PORT, LED_PCSCAN_PIN); // LED4: CAN activity
+  bool can_ok = true;
+  const bool use_deye_v33 = !alarm_test_use_pylon;
+
+  uint16_t tx_cvl = charge_voltage_limit;
+  uint16_t tx_ccl = charge_current_limit;
+  uint16_t tx_dcl = discharge_current_limit;
+  float tx_temp = bms_temp;
+  float tx_t_max = bank_temp_max;
+  float tx_t_min = bank_temp_min;
+
+  uint8_t tx_soc = bms_soc;
+  if (tx_dcl == 0 || bank_sc_protect) {
+    tx_soc = 0;
+  } else if (charge_temp_inhibit) {
+    if (!bms_is_discharging(1.0f))
+      tx_soc = 100;
+  } else if (charge_cell_ov_inhibit || (bms_soc >= 99 && tx_ccl == 0)) {
+    tx_soc = 100;
+  } else if (bank_low_capacity_warn && tx_soc > 5) {
+    tx_soc = 5;
+  }
+
+  uint8_t tx_req_flags = 0x00U;
+  if (bms_data_valid && !pack_imbalance_inhibit) {
+    if (!charge_cell_ov_inhibit && !charge_temp_inhibit && !bank_all_packs_standby && tx_ccl > 0U) {
+      tx_req_flags |= 0x80U;
+      if (bank_low_capacity_warn)
+        tx_req_flags |= 0x08U;
+    }
+    if (!discharge_cell_uv_inhibit && !discharge_temp_inhibit && !bank_sc_protect && tx_dcl > 0U)
+      tx_req_flags |= 0x40U;
+  }
+
+  uint8_t tx_dy_p0 = can_dy_p0, tx_dy_p1 = can_dy_p1, tx_dy_p2 = can_dy_p2, tx_dy_p3 = can_dy_p3;
+  uint8_t tx_dy_a4 = can_dy_a4, tx_dy_a5 = can_dy_a5, tx_dy_e6 = can_dy_e6;
+  uint8_t tx_py_p0 = can_protect_b0, tx_py_p1 = can_protect_b1;
+  uint8_t tx_py_a2 = can_alarm_b2, tx_py_a3 = can_alarm_b3;
+
+  switch (alarm_test_code) {
+  case 0: // Baseline: live BMS telemetry with no fault injection
+    break;
+  case 1: // Cell OV Protect (stop charge, keep EPS/discharge alive)
+    tx_dy_p0 |= 0x01U;
+    tx_py_p0 |= CAN_PROT_CELL_OV;
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+    break;
+  case 2: // Cell UV Warning (50% DCL + warning bit)
+    tx_dy_a4 |= 0x02U;
+    tx_py_a2 |= CAN_PROT_CELL_UV;
+    tx_dcl /= 2U;
+    break;
+  case 3: // Cell UV Protect (DCL=0 + Discharge_EN=0 + protect bit)
+    tx_dy_p0 |= 0x02U;
+    tx_py_p0 |= CAN_PROT_CELL_UV;
+    tx_dcl = 0;
+    tx_req_flags &= (uint8_t)~0x40U;
+    break;
+  case 4: // Cold <2C (CCL=0 only, real SOC — verify off-grid Deye behavior)
+    tx_temp = 0.0f;
+    tx_t_min = 0.0f;
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+    break;
+  case 5: // Cold <2C + SOC=100% workaround
+    tx_temp = 0.0f;
+    tx_t_min = 0.0f;
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+    tx_soc = 100;
+    break;
+  case 6: // Over-Temp Protect (+60C)
+    tx_temp = 60.0f;
+    tx_t_max = 60.0f;
+    tx_dy_p0 |= 0x40U;
+    tx_dy_p1 |= 0x10U;
+    tx_py_p0 |= CAN_PROT_OT;
+    tx_ccl = 0;
+    tx_dcl = 0;
+    tx_req_flags = 0x00U;
+    break;
+  case 7: // Under-Temp Protect (-5C)
+    tx_temp = -5.0f;
+    tx_t_min = -5.0f;
+    tx_dy_p0 |= 0x80U;
+    tx_py_p0 |= CAN_PROT_UT;
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+    break;
+  case 8: // Charge Over-Current (COC)
+    tx_dy_p0 |= 0x10U;
+    tx_py_p1 |= CAN_PROT_CHARGE_OC;
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+    break;
+  case 9: // Discharge Over-Current (DOC)
+    tx_dy_p0 |= 0x20U;
+    tx_py_p0 |= CAN_PROT_DISCHARGE_OC;
+    tx_dcl = 0;
+    tx_req_flags &= (uint8_t)~0x40U;
+    break;
+  case 10: // MOSFET OT Protect (+88C level)
+    tx_dy_p1 |= 0x04U;
+    tx_dy_a5 |= 0x04U;
+    tx_py_p0 |= CAN_PROT_OT;
+    if (tx_ccl > 50U)
+      tx_ccl = 50U;
+    if (tx_dcl > 50U)
+      tx_dcl = 50U;
+    break;
+  case 11: // System / Internal Error
+    tx_dy_p3 |= 0x08U;
+    tx_py_p1 |= CAN_PROT_SYSTEM_ERROR;
+    break;
+  case 12: // Short Circuit (AFE SCD)
+    tx_dy_p2 |= 0x08U;
+    tx_py_p1 |= CAN_PROT_SYSTEM_ERROR;
+    tx_ccl = 0;
+    tx_dcl = 0;
+    tx_req_flags = 0x00U;
+    break;
+  case 13: // Force Charge Request (SOC=5%, Req_Full_Charge=0x08)
+    tx_soc = 5;
+    if (!charge_temp_inhibit && !charge_cell_ov_inhibit && !bank_sc_protect && tx_ccl > 0U)
+      tx_req_flags |= (0x80U | 0x08U);
+    break;
+  case 14: // Pure Fail-Closed (CCL=0, DCL=0, 0x35C=0x00, 0x359 clean)
+    tx_ccl = 0;
+    tx_dcl = 0;
+    tx_req_flags = 0x00U;
+    break;
+  default:
+    break;
+  }
+
+  // Enforce real battery safety limits over any test case
+  if (charge_temp_inhibit || charge_cell_ov_inhibit || bank_sc_protect) {
+    tx_ccl = 0;
+    tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
+  }
+  if (discharge_cell_uv_inhibit || discharge_temp_inhibit || bank_sc_protect) {
+    tx_dcl = 0;
+    tx_req_flags &= (uint8_t)~0x40U;
+  }
+
+  uint8_t data[8] = {0};
+  put_u16le(&data[0], tx_cvl);
+  put_u16le(&data[2], tx_ccl);
+  put_u16le(&data[4], tx_dcl);
+  put_u16le(&data[6], DISCHARGE_VOLTAGE_LIMIT_X10);
+  can_ok = send_can_std(CAN_ID_LIMITS, data, 8) && can_ok;
+
+  memset(data, 0, 8);
+  put_u16le(&data[0], tx_soc);
+  put_u16le(&data[2], bms_soh);
+  can_ok = send_can_std(CAN_ID_SOC, data, use_deye_v33 ? 8 : 4) && can_ok;
+
+  memset(data, 0, 8);
+  put_u16le(&data[0], (uint16_t)round_to_i16(bms_voltage * 100.0f));
+  put_u16le(&data[2], (uint16_t)round_to_i16(bms_current * 10.0f));
+  put_u16le(&data[4], (uint16_t)round_to_i16(tx_temp * 10.0f));
+  can_ok = send_can_std(CAN_ID_STATUS, data, use_deye_v33 ? 8 : 6) && can_ok;
+
+  memset(data, 0, 8);
+  if (use_deye_v33) {
+    data[0] = tx_dy_p0;
+    data[1] = tx_dy_p1;
+    data[2] = tx_dy_p2;
+    data[3] = tx_dy_p3;
+    data[4] = tx_dy_a4;
+    data[5] = tx_dy_a5;
+    data[6] = tx_dy_e6;
+    data[7] = 0;
+  } else {
+    data[0] = tx_py_p0;
+    data[1] = tx_py_p1;
+    data[2] = tx_py_a2;
+    data[3] = tx_py_a3;
+    data[4] = bms_pack_count;
+    data[5] = 'P';
+    data[6] = 'N';
+    data[7] = 0;
+  }
+  can_ok = send_can_std(CAN_ID_PROTECT, data, 8) && can_ok;
+
+  memset(data, 0, 8);
+  data[0] = tx_req_flags;
+  can_ok = send_can_std(CAN_ID_FLAGS, data, use_deye_v33 ? 8 : 2) && can_ok;
+
+  if (use_deye_v33) {
+    memset(data, 0, 8);
+    data[0] = 'D';
+    data[1] = 'Y';
+    data[2] = '0';
+    data[3] = '0';
+    data[4] = '1';
+    data[5] = bms_pack_count;
+    uint32_t total_cap_01ah = 0;
+    if (bms_data_valid) {
+      for (uint8_t i = 0; i < 16U; i++) {
+        if (pack_telem[i].online) {
+          total_cap_01ah += (pack_telem[i].designed_cap_01ah > 0U)
+                                ? pack_telem[i].designed_cap_01ah
+                                : 1000U;
+        }
+      }
+    }
+    if (total_cap_01ah == 0U)
+      total_cap_01ah = (uint32_t)bms_pack_count * 1000U;
+    if (total_cap_01ah > 0xFFFFU)
+      total_cap_01ah = 0xFFFFU;
+    put_u16le(&data[6], (uint16_t)total_cap_01ah);
+    can_ok = send_can_std(CAN_ID_BRAND, data, 8) && can_ok;
+
+    memset(data, 0, 8);
+    uint16_t cell_max = (bms_data_valid && bank_max_cell_mv != 0) ? bank_max_cell_mv : 0;
+    uint16_t cell_min = (bms_data_valid && bank_min_cell_mv != 0xFFFF) ? bank_min_cell_mv : 0;
+    put_u16le(&data[0], cell_max);
+    put_u16le(&data[2], cell_min);
+    put_u16le(&data[4], (uint16_t)round_to_i16(tx_t_max * 10.0f));
+    put_u16le(&data[6], (uint16_t)round_to_i16(tx_t_min * 10.0f));
+    can_ok = send_can_std(CAN_ID_CELL_EXTREMES, data, 8) && can_ok;
+
+    static const uint8_t deye_cfg[8] = {0x20, 0x08, 0x21, 0x02, 0x00, 0x00, 0x00, 0x00};
+    can_ok = send_can_std(CAN_ID_DEYE_CFG, deye_cfg, 8) && can_ok;
+
+    memset(data, 0, 8);
+    uint8_t norm_cnt = 0, no_chg_cnt = 0, no_dsg_cnt = 0;
+    if (bms_data_valid) {
+      for (uint8_t i = 0; i < 16U; i++) {
+        if (pack_telem[i].online) {
+          if (!pack_telem[i].protect_active)
+            norm_cnt++;
+          if (!pack_telem[i].charge_ok)
+            no_chg_cnt++;
+          if (!pack_telem[i].discharge_ok)
+            no_dsg_cnt++;
+        }
+      }
+    } else {
+      norm_cnt = bms_pack_count;
+    }
+    uint8_t lost_cnt = 0;
+    uint16_t pend_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
+    for (uint8_t i = 0; i < 16U; i++) {
+      if (pend_lost & (1U << i))
+        lost_cnt++;
+    }
+    data[0] = norm_cnt;
+    data[1] = no_chg_cnt;
+    data[2] = no_dsg_cnt;
+    data[3] = lost_cnt;
+    data[4] = bms_pack_count;
+    can_ok = send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8) && can_ok;
+
+    memset(data, 0, 8);
+    put_u16le(&data[0], tx_ccl);
+    put_u16le(&data[2], tx_dcl);
+    can_ok = send_can_std(CAN_ID_GRID_LIMITS, data, 8) && can_ok;
+
+    watchdog_feed();
+    if (bms_data_valid && can_ok) {
+      send_deye_per_pack_frames();
+    }
+  } else {
+    static const uint8_t brand[8] = {'P', 'Y', 'L', 'O', 'N', 0, 0, 0};
+    send_can_std(CAN_ID_BRAND, brand, 8);
+  }
+
+  can_led_off_ms = millis() + 100; // keep the LED on briefly after TX
+}
+#else
 static void send_all_frames(void) {
   gpio_bit_set(LED_PCSCAN_PORT, LED_PCSCAN_PIN); // LED4: CAN activity
   bool can_ok = true;
@@ -2689,6 +2990,7 @@ static void send_all_frames(void) {
 
   can_led_off_ms = millis() + 100; // keep the LED on briefly after TX
 }
+#endif
 
 /* FWDGT — незалежний watchdog (LSI). SPL-джерела gd32f30x_fwdgt.c у проєкті нема,
  * тому регістри пишуться напряму. FWDGT_PSC_DIV256 + RLD 400 →
@@ -2831,6 +3133,50 @@ static uint8_t dip_read_code(void) {
   return code;
 }
 
+#ifdef ALARM_TEST_MODE
+static void dip_charge_profile_apply(uint8_t code) {
+  alarm_test_code = (uint8_t)(code & 0x0FU);
+  alarm_test_use_pylon = ((code & DIP_FORCED_BALANCE_MASK) != 0U);
+  alarm_test_applied_raw = code;
+
+  // Fix live battery operating profile to safe Victron 53.2 V / 15 A per pack,
+  // PCS-485 in passive mirror mode (DIP3 bit=0), and manual swing OFF (DIP5 bit=0).
+  profile_charge_voltage_limit = CHARGE_VOLTAGE_LIMIT_VICTRON;
+  profile_taper_start_mv = CELL_TAPER_START_MV_VICTRON;
+  profile_charge_stop_mv = CELL_CHARGE_STOP_MV_VICTRON;
+  profile_charge_reenable_mv = CELL_CHARGE_REENABLE_MV_VICTRON;
+  profile_charge_current_per_pack_x10 = CHARGE_CURRENT_LIMIT_PER_PACK_DIP4_LIMIT_X10;
+  charge_voltage_limit = profile_charge_voltage_limit;
+
+  dip_applied_code = (uint8_t)(DIP2_PROFILE_VICTRON_MASK | DIP_CHARGE_CURRENT_LIMIT_30A);
+  pcs_mode_apply(dip_applied_code);
+  fast_poll_mode_apply(dip_applied_code);
+}
+
+static void dip_charge_profile_init(void) {
+  rcu_periph_clock_enable(DIP_GPIO_RCU);
+  gpio_init(DIP_GPIO_PORT, GPIO_MODE_IPU, GPIO_OSPEED_2MHZ, DIP_GPIO_PINS);
+  rcu_periph_clock_enable(DIP5_GPIO_RCU);
+  gpio_init(DIP5_GPIO_PORT, GPIO_MODE_IPU, GPIO_OSPEED_2MHZ, DIP5_GPIO_PIN);
+  dip_last_code = dip_read_code();
+  dip_stable_reads = 4;
+  dip_charge_profile_apply(dip_last_code);
+}
+
+static void dip_charge_profile_poll(void) {
+  uint8_t code = dip_read_code();
+  if (code != dip_last_code) {
+    dip_last_code = code;
+    dip_stable_reads = 0;
+    return;
+  }
+  if (dip_stable_reads < 4)
+    dip_stable_reads++;
+  // 4 x 250 ms = 1.0 s settle debounce so intermediate toggle states never fire spurious alarms.
+  if (dip_stable_reads >= 4 && code != alarm_test_applied_raw)
+    dip_charge_profile_apply(code);
+}
+#else
 static void dip_charge_profile_apply(uint8_t code) {
   // Priority: DIP2 (53.2 V Victron) > DIP1 (51.0 V Float) > Default OFF (54.0 V Vision)
   if (dip_is_victron_profile(code)) {
@@ -2891,6 +3237,7 @@ static void dip_charge_profile_poll(void) {
   if (dip_stable_reads >= 2 && code != dip_applied_code)
     dip_charge_profile_apply(code);
 }
+#endif
 
 int main(void) {
   SystemInit();
