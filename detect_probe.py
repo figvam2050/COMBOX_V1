@@ -65,7 +65,7 @@ def detect_connected_probes():
     elif sys.platform == "win32":
         try:
             cmd = 'powershell -NoProfile -Command "Get-PnpDevice -PresentOnly | Select-Object -ExpandProperty InstanceId"'
-            out = subprocess.check_output(cmd, shell=True, timeout=2).decode("utf-8", "ignore")
+            out = subprocess.check_output(cmd, shell=True, timeout=5).decode("utf-8", "ignore")
             if "VID_0D28" in out.upper():
                 if not any(x[0] == "cmsis-dap" for x in probes):
                     probes.append(("cmsis-dap", None, "DAPLink (Windows PNP)"))

@@ -184,20 +184,28 @@ def parse_slcan_line(line: str) -> Optional[CanFrame]:
         if cmd == 't':  # Standard data frame
             can_id = int(line[1:4], 16)
             dlc = int(line[4])
+            if not (0 <= dlc <= 8) or len(line) != 5 + dlc * 2:
+                return None
             data = bytes.fromhex(line[5:5 + dlc * 2])
             return CanFrame(can_id=can_id, is_extended=False, is_rtr=False, dlc=dlc, data=data, raw=line)
         elif cmd == 'T':  # Extended data frame
             can_id = int(line[1:9], 16)
             dlc = int(line[9])
+            if not (0 <= dlc <= 8) or len(line) != 10 + dlc * 2:
+                return None
             data = bytes.fromhex(line[10:10 + dlc * 2])
             return CanFrame(can_id=can_id, is_extended=True, is_rtr=False, dlc=dlc, data=data, raw=line)
         elif cmd == 'r':  # Standard RTR frame
             can_id = int(line[1:4], 16)
             dlc = int(line[4])
+            if not (0 <= dlc <= 8):
+                return None
             return CanFrame(can_id=can_id, is_extended=False, is_rtr=True, dlc=dlc, data=b"", raw=line)
         elif cmd == 'R':  # Extended RTR frame
             can_id = int(line[1:9], 16)
             dlc = int(line[9])
+            if not (0 <= dlc <= 8):
+                return None
             return CanFrame(can_id=can_id, is_extended=True, is_rtr=True, dlc=dlc, data=b"", raw=line)
     except (ValueError, IndexError):
         return None
@@ -212,7 +220,7 @@ def detect_proto_hint(f: CanFrame, current_proto: str) -> str:
             return "deye"
         if d.startswith(b"PYLON"):
             return "pylon"
-    if cid in (0x361, 0x363, 0x364, 0x371) or (0x110 <= cid <= 0x65F and (cid & 0x0F0) in (0x110, 0x150, 0x200, 0x400, 0x500, 0x600, 0x650)):
+    if cid in (0x361, 0x363, 0x364, 0x371) or (0x110 <= cid <= 0x65F and (cid & 0xFF0) in (0x110, 0x150, 0x200, 0x400, 0x500, 0x600, 0x650)):
         return "deye"
     if cid == 0x359 and len(d) >= 7 and d[5:7] == b"PN":
         return "pylon"
@@ -421,13 +429,20 @@ class SlcanBus:
             try:
                 self.ser.write(b"C\r")
                 time.sleep(0.02)
-                self.ser.close()
             except Exception:
                 pass
+            finally:
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
 
     def read_frame(self, rx_buf: bytes) -> Tuple[Optional[CanFrame], bytes]:
         """Читає та повертає наступний валідний кадр із вхідного буфера."""
+        did_read = False
         while True:
+            if len(rx_buf) > 4096:
+                rx_buf = rx_buf[-4096:]
             if b"\r" in rx_buf:
                 line_bytes, rx_buf = rx_buf.split(b"\r", 1)
                 line = line_bytes.decode("ascii", errors="replace").strip()
@@ -437,10 +452,11 @@ class SlcanBus:
                         frame.timestamp = time.monotonic()
                         return frame, rx_buf
                 continue
-            if not self.ser or not self.ser.is_open:
+            if did_read or not self.ser or not self.ser.is_open:
                 return None, rx_buf
             avail = getattr(self.ser, "in_waiting", 0) or 256
             chunk = self.ser.read(min(avail, 1024))
+            did_read = True
             if not chunk:
                 return None, rx_buf
             rx_buf += chunk
@@ -494,6 +510,12 @@ def run_selftest() -> int:
         assert exp_substr in desc, f"Декод не містить '{exp_substr}':\n  Отримано: {desc}"
         print(f"[OK] 0x{frame.can_id:03X} -> {desc}")
         passed += 1
+
+    # Перевірка bitmask 0xFF0 у detect_proto_hint та валідації DLC / довжини SLCAN
+    f_150 = parse_slcan_line("t15080B0228008F02DA03")
+    assert f_150 is not None and detect_proto_hint(f_150, "pylon") == "deye", "0x150 має розпізнаватися як Deye"
+    assert parse_slcan_line("t35181C") is None, "Усічений кадр t35181C має відхилятися"
+    assert parse_slcan_line("t3519001122334455667788") is None, "Кадр із DLC=9 має відхилятися"
 
     print("=" * 65)
     print(f"Всі {passed} векторів успішно перевірені (100% OK).")
@@ -604,6 +626,8 @@ def main() -> int:
 
     except KeyboardInterrupt:
         print("\nЗупинка за запитом користувача.")
+    except (OSError, serial.SerialException) as e:
+        print(f"\nПомилка послідовного порту (можливе відключення USB): {e}", file=sys.stderr)
     finally:
         bus.close()
         elapsed_total = time.monotonic() - t0

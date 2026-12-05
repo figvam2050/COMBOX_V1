@@ -250,8 +250,21 @@ def run_selftest() -> int:
     t4 = "\n".join(out4)
     assert "WAKE" in t4 and "unexpected write" not in t4 and sn4.writes == 0, t4
     assert "t=-2/-5/-1" in t4, t4
+
+    # Back-to-back identical 8-byte FC06 frames (TX request + RS485 echo) must not be dropped
+    fc06_frames, _, _ = extract_frames(w_req + w_req)
+    assert len(fc06_frames) == 2 and not _is_duplicate_frame(fc06_frames[1], fc06_frames[0]), fc06_frames
+    fc03_req = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x1C])
+    fc03_req += modbus_crc16(fc03_req).to_bytes(2, "little")
+    assert _is_duplicate_frame(fc03_req, fc03_req), "consecutive identical FC03 must be dropped"
+
     print("selftest OK")
     return 0
+
+
+def _is_duplicate_frame(frame: bytes, prev) -> bool:
+    """Return True for stale identical consecutive frames (never drop 8-byte FC06 TX+echo)."""
+    return prev is not None and frame == prev and not (len(frame) == 8 and frame[1] == 0x06)
 
 
 def main() -> int:
@@ -328,7 +341,7 @@ def main() -> int:
             return
         prev = None
         for f in frames:
-            if f == prev:
+            if _is_duplicate_frame(f, prev):
                 dropped_dups += 1
                 continue
             prev = f
@@ -349,6 +362,8 @@ def main() -> int:
                 last_rx = now
     except KeyboardInterrupt:
         pass
+    except serial.SerialException as e:
+        print(f"# serial error: {e}", file=sys.stderr)
     finally:
         if buf:
             frames, drop, _ = extract_frames(buf)

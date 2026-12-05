@@ -7,6 +7,7 @@ tools/export_manual_pdf.py — Генерація автономного HTML т
 """
 
 import os
+import shutil
 import sys
 import subprocess
 
@@ -374,7 +375,7 @@ def main():
     ]
     chrome_bin = None
     for cp in chrome_paths:
-        if os.path.exists(cp) or subprocess.run(["which", cp], capture_output=True).returncode == 0:
+        if os.path.exists(cp) or shutil.which(cp):
             chrome_bin = cp
             break
 
@@ -387,7 +388,7 @@ def main():
             "--no-pdf-header-footer",
             HTML_PATH,
         ]
-        res = subprocess.run(cmd, capture_output=True)
+        res = subprocess.run(cmd, capture_output=True, timeout=60)
         if res.returncode == 0 and os.path.exists(PDF_PATH):
             size_kb = os.path.getsize(PDF_PATH) / 1024
             print(f"✓ PDF успішно створено: {PDF_PATH} ({size_kb:.1f} КБ)")

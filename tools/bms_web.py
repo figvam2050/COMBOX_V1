@@ -935,6 +935,7 @@ class BmsBus:
         self._rescan_requested = True
         self._bg_probe_idx = 0
         self._passive_last_req = {}
+        self._mode_reconfig = False
         self._stop = False
         self._mock_t = 0.0
 
@@ -1129,12 +1130,7 @@ class BmsBus:
             if new_mode not in ("active", "passive") or self.mode == new_mode:
                 return
             self.mode = new_mode
-            if not self.mock and self.ser and self.ser.is_open:
-                try:
-                    self.ser.timeout = self.PASSIVE_GAP_S if self.mode == "passive" else RESP_TIMEOUT_S
-                    self.ser.reset_input_buffer()
-                except Exception:
-                    pass
+            self._mode_reconfig = True
             if self.mode == "active":
                 self._rescan_requested = True
 
@@ -1575,8 +1571,21 @@ class BmsBus:
             # Auto mode: drop the port only if it vanished or stopped being
             # USB-serial. A working port is never replaced by another dongle.
             self._maybe_switch_port()
+            with self.lock:
+                reconfig = self._mode_reconfig
+                cur_mode = self.mode
+                if reconfig:
+                    self._mode_reconfig = False
+            if reconfig:
+                if not self.mock and self.ser and self.ser.is_open:
+                    try:
+                        self.ser.timeout = self.PASSIVE_GAP_S if cur_mode == "passive" else RESP_TIMEOUT_S
+                        self.ser.reset_input_buffer()
+                    except Exception:
+                        pass
+                buf = b""
             try:
-                if self.mode == "active":
+                if cur_mode == "active":
                     self.active_step()
                 else:
                     buf = self.passive_step(buf)
@@ -3523,8 +3532,8 @@ function getComboxProfileSummary() {
   } else {
     baseCvlShort = '54.0 В';
     baseCvlLabel = '54.0 В (Vision 100%)';
-    swingShort = '54.0↔52.2 В';
-    swingLabel = '54.0 ↔ 52.2 В (імпульс 51.5 В)';
+    swingShort = '53.2↔52.2 В';
+    swingLabel = '53.2 ↔ 52.2 В (імпульс 51.5 В)';
   }
 
   const cclPerPack = dip4 ? 15 : 50;
@@ -3703,7 +3712,7 @@ function renderDipModalContent() {
         <tr>
           <td><b>Cell OV (Перезаряд)</b></td>
           <td>Warn 3.600 В · Protect 3.650 В · <b>Release 3.400 В</b></td>
-          <td>Профілі 54.0 / 53.2 / 51.0 В · Float Hold <b>52.2 В</b> · гойдалка DIP 5</td>
+          <td>Профілі 54.0 / 53.2 / 51.0 В · Float Hold <b>52.2 В</b> · ручна гойдалка DIP 5</td>
         </tr>
         <tr>
           <td><b>Float Style</b></td>
@@ -4547,13 +4556,31 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "not found", "text/plain")
 
+    def _read_json_body(self):
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            n = int(raw_len)
+        except ValueError:
+            self._send(400, json.dumps({"ok": False, "err": "bad Content-Length"}), "application/json")
+            return None
+        if n < 0 or n > 1_048_576:
+            self._send(400, json.dumps({"ok": False, "err": "Content-Length out of range"}), "application/json")
+            return None
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            self._send(400, json.dumps({"ok": False, "err": "invalid json"}), "application/json")
+            return None
+        if not isinstance(data, dict):
+            self._send(400, json.dumps({"ok": False, "err": "json object expected"}), "application/json")
+            return None
+        return data
+
     def do_POST(self):
         if self.path == "/api/mode":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                req = json.loads(self.rfile.read(n) or b"{}")
-            except Exception:
-                req = {}
+            req = self._read_json_body()
+            if req is None:
+                return
             new_mode = req.get("mode")
             if new_mode in ("active", "passive"):
                 self.bus.set_mode(new_mode)
@@ -4562,21 +4589,17 @@ class Handler(BaseHTTPRequestHandler):
             self.bus.request_rescan()
             self._send(200, json.dumps({"ok": True}), "application/json")
         elif self.path == "/api/logcfg":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                req = json.loads(self.rfile.read(n) or b"{}")
-            except Exception:
-                req = {}
+            req = self._read_json_body()
+            if req is None:
+                return
             cfg = self.bus.set_log_cfg(
                 req.get("alarm"), req.get("work"), req.get("work_interval"))
             self._send(200, json.dumps({"ok": True, "log_cfg": cfg}),
                        "application/json")
         elif self.path == "/api/log":
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                req = json.loads(self.rfile.read(n) or b"{}")
-            except Exception:
-                req = {}
+            req = self._read_json_body()
+            if req is None:
+                return
             on = bool(req.get("on"))
             bus = self.bus
             addr_str = req.get("addr")
@@ -5234,7 +5257,8 @@ def main() -> int:
 
     bus = BmsBus(port, args.baud, initial_addr=args.addr, mock=args.mock,
                  passive=args.passive, auto_port=auto_port)
-    threading.Thread(target=bus.loop, daemon=True).start()
+    bus_thread = threading.Thread(target=bus.loop, daemon=True)
+    bus_thread.start()
     Handler.bus = bus
     srv = ThreadingHTTPServer(("127.0.0.1", args.http), Handler)
 
@@ -5250,6 +5274,8 @@ def main() -> int:
     finally:
         bus._stop = True
         srv.server_close()
+        bus_thread.join(timeout=2.0)
+        bus._drop_serial()
     return 0
 
 
