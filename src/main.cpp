@@ -325,13 +325,11 @@ static uint8_t calc_adaptive_soc(uint16_t avg_cell_mv, uint16_t min_cell_mv,
 
 // ===== Balance session engine (17.10.2026, updated 14.11.2026) =====
 // DIP1 OFF, DIP2 OFF (Vision): CVL 54.0 V; DIP2 ON (Victron priority): CVL 53.2 V.
-// DIP1 ON, DIP2 OFF (Float): CVL 51.0 V with gentle 2 A trickle from 3400 mV;
-// adaptive balance Float Hold (52.2 V) runs at most once per 14 days (90 min cap).
 // Soft Pre-taper, DIP5 manual pulse swing ("гойдалка"), and bank safety current limits.
 // Automatic timer/schedule-based balancing has been removed; balancing is manual-only via DIP5 = ON.
 #define BAL_PRE_TAPER_CELL_MV 3420 // Soft Pre-taper: start throttling before steep LiFePO4 knee
 #define BAL_HOLD_A_X10 50          // 5.0 A per pack cap during DIP5 manual balancing (< fine_hold_mv)
-#define BAL_HOLD_FINE_CELL_MV 3550 // Fine hold threshold (>= 3.55 V -> 2.0 A per pack)
+#define BAL_HOLD_FINE_CELL_MV 3500 // Fine hold threshold (>= 3.50 V -> 2.0 A per pack)
 #define BAL_HOLD_FINE_A_X10 20     // 2.0 A per pack fine trickle during DIP5 manual balancing
 #define BAL_BANK_MAX_TOTAL_CCL_X10 50 // 5.0 A max total bank charge current during DIP5 balancing
 #define BAL_BANK_FINE_TOTAL_CCL_X10 20 // 2.0 A max total bank charge current when max cell >= fine_hold_mv
@@ -531,6 +529,7 @@ typedef struct {
   bool protect_active;
   bool charge_ok;
   bool discharge_ok;
+  bool in_standby;
   uint16_t voltage_10mv;
   int16_t current_10ma;
   uint8_t soc;
@@ -1174,9 +1173,13 @@ static void bms_poll_step(uint32_t now) {
           pack_ever_seen_mask |= (1 << current_addr_index);
         }
       } else if (bms_is_valid_exception(current_addr_index + 1)) {
-        // Pack answered with valid CRC Modbus exception (e.g. 0x06 Busy): keep alive in sweep
-        last_bms_response_ms = now;
-        sweep_seen_mask |= (1U << current_addr_index);
+        // Pack answered with valid CRC Modbus exception (e.g. 0x06 Busy):
+        // Do NOT set sweep_seen_mask so latched telemetry is folded in bms_aggregate_data().
+        // Only refresh Fail-Closed timer when at least one other pack responded normally
+        // this sweep, so a 1-pack bank stuck on 0x83 Busy > 8 s enters Fail-Closed.
+        if (agg_count > 0) {
+          last_bms_response_ms = now;
+        }
       }
       bms_advance_poll_address(now);
       last_bms_finish = now;
@@ -1299,10 +1302,11 @@ static bool bms_parse_response(uint8_t expected_addr) {
     if (pack_t_min > 500.0f || (float)t_amb < pack_t_min) pack_t_min = (float)t_amb;
   }
   if (data_bytes >= 70) {
+    bool ambient_is_cold =
+        (t_amb >= -40 && t_amb <= 5) || (t_cell_max >= -40 && t_cell_max <= 5);
     for (uint8_t k = 0; k < 4; k++) {
       int8_t ts = (int8_t)uart_rx_buffer[69 + k];
-      if (ts >= -40 && ts <= 120 &&
-          (ts != 0 || uart_rx_buffer[69] != 0 || uart_rx_buffer[70] != 0)) {
+      if (ts >= -40 && ts <= 120 && (ts != 0 || ambient_is_cold)) {
         if (pack_t_max < -500.0f || (float)ts > pack_t_max) pack_t_max = (float)ts;
         if (pack_t_min > 500.0f || (float)ts < pack_t_min) pack_t_min = (float)ts;
       }
@@ -1506,8 +1510,10 @@ static bool bms_parse_response(uint8_t expected_addr) {
   bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
   bool standby_zero_current = ((reg_status & 0x0001U) == 0U) &&
                               (raw_current >= -50 && raw_current <= 50);
-  if (!is_bal && pack_max_cell_mv >= standby_cell_thresh_mv &&
-      (((reg_protect & 0x1000U) && raw_current > -500) || standby_zero_current))
+  bool pack_standby =
+      !is_bal && pack_max_cell_mv >= standby_cell_thresh_mv &&
+      (((reg_protect & 0x1000U) && raw_current > -500) || standby_zero_current);
+  if (pack_standby)
     pack_charge_ok = false;
   if (pack_ov_protect_latched[pack_idx])
     pack_charge_ok = false;
@@ -1572,6 +1578,7 @@ static bool bms_parse_response(uint8_t expected_addr) {
   pt->protect_active = pack_prot;
   pt->charge_ok = pack_charge_ok;
   pt->discharge_ok = pack_discharge_ok;
+  pt->in_standby = pack_standby;
   pt->voltage_10mv = raw_voltage;
   pt->current_10ma = raw_current;
   pt->soc = (raw_soc <= 100U) ? (uint8_t)raw_soc : bms_soc;
@@ -1595,13 +1602,56 @@ static bool bms_parse_response(uint8_t expected_addr) {
 }
 
 static uint16_t calculate_charge_limit(uint8_t pack_count) {
+  bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
+
+  // Always update thermal and cell-OV inhibit/derate state even when pack_count == 0
+  // so CAN failsafes (can_soc = 100% < +2 C) and LED1 blink codes never get bypassed.
+  if (agg_temp_min < 500.0f && agg_temp_max > -500.0f) {
+    // Temperature cut-offs: LiFePO4 plating occurs below +2°C; over-temp at 55°C.
+    // Hysteresis release: re-enable only when temp is within [+3°C .. 50°C] to prevent chattering.
+    if (agg_temp_min < TEMP_CHARGE_MIN_C || agg_temp_max >= TEMP_CHARGE_MAX_C) {
+      charge_temp_inhibit = true;
+    } else if (charge_temp_inhibit) {
+      if (agg_temp_min >= TEMP_CHARGE_MIN_REENABLE_C && agg_temp_max <= TEMP_CHARGE_MAX_REENABLE_C) {
+        charge_temp_inhibit = false;
+      }
+    }
+
+    // Multi-step BYD-style thermal derating status flag:
+    // Active when coldest cell < 10°C or hottest cell >= 42°C.
+    if (agg_temp_min < TEMP_CHARGE_COLD_DERATE_C || agg_temp_max >= TEMP_CHARGE_DERATE_C) {
+      charge_temp_derate = true;
+    } else if (charge_temp_derate && agg_temp_min >= TEMP_CHARGE_COLD_DERATE_REENABLE_C && agg_temp_max <= TEMP_CHARGE_DERATE_REENABLE_C) {
+      charge_temp_derate = false;
+    }
+  }
+
+  // Cell voltage cut-off:
+  // In DIP5 manual balancing, hard cutoff is pushed to CELL_EMERGENCY_OV_MV (3620 mV)
+  // because swing regulation (53.2 / 52.2 V) prevents cells from staying too high,
+  // avoiding premature 0 A cutoffs that force Deye into Standby.
+  uint16_t stop_mv = is_bal ? CELL_EMERGENCY_OV_MV : profile_charge_stop_mv;
+  uint16_t reenable_mv = is_bal ? (CELL_EMERGENCY_OV_MV - 50) : profile_charge_reenable_mv;
+  if (agg_max_cell_mv > 0) {
+    if (agg_max_cell_mv >= stop_mv) {
+      charge_cell_ov_inhibit = true;
+    } else if (charge_cell_ov_inhibit) {
+      // Release on passive voltage drop below reenable threshold OR on significant discharge current:
+      // DIP5=OFF uses 10.0 A so 1-3 A inverter hunting never toggles Charge <-> Discharge; DIP5=ON uses 2.0 A.
+      float ov_release_a = (dip_applied_code & DIP_FORCED_BALANCE_MASK) ? 2.0f : 10.0f;
+      bool discharge_release = bms_is_discharging(ov_release_a) && (agg_max_cell_mv < CELL_PHYSICAL_OV_WARN_CONFIRM_MV);
+      if (agg_max_cell_mv < reenable_mv || discharge_release) {
+        charge_cell_ov_inhibit = false;
+      }
+    }
+  }
+
   // All packs in Standby or disconnected: return 0 A immediately
   if (pack_count == 0) {
     return 0;
   }
 
   uint32_t per_pack_x10 = profile_charge_current_per_pack_x10;
-  bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
   uint16_t fine_hold_mv =
       dip_is_float_profile(dip_applied_code)
           ? 3440
@@ -1617,45 +1667,9 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
   }
   uint32_t max_current_x10 = per_pack_x10 * pack_count;
 
-  // Temperature cut-offs: LiFePO4 plating occurs below +2°C; over-temp at 55°C.
-  // Hysteresis release: re-enable only when temp is within [+3°C .. 50°C] to prevent chattering.
-  if (agg_temp_min < TEMP_CHARGE_MIN_C || agg_temp_max >= TEMP_CHARGE_MAX_C) {
-    charge_temp_inhibit = true;
-  } else if (charge_temp_inhibit) {
-    if (agg_temp_min >= TEMP_CHARGE_MIN_REENABLE_C && agg_temp_max <= TEMP_CHARGE_MAX_REENABLE_C) {
-      charge_temp_inhibit = false;
-    }
-  }
-
-  // Multi-step BYD-style thermal derating status flag:
-  // Active when coldest cell < 10°C or hottest cell >= 42°C.
-  if (agg_temp_min < TEMP_CHARGE_COLD_DERATE_C || agg_temp_max >= TEMP_CHARGE_DERATE_C) {
-    charge_temp_derate = true;
-  } else if (charge_temp_derate && agg_temp_min >= TEMP_CHARGE_COLD_DERATE_REENABLE_C && agg_temp_max <= TEMP_CHARGE_DERATE_REENABLE_C) {
-    charge_temp_derate = false;
-  }
-
   // System error or over-current protection from 0x359
   if (can_protect_b1 & (CAN_PROT_CHARGE_OC | CAN_PROT_SYSTEM_ERROR)) {
     return 0;
-  }
-
-  // Cell voltage cut-off:
-  // In DIP5 manual balancing, hard cutoff is pushed to CELL_EMERGENCY_OV_MV (3620 mV)
-  // because swing regulation (53.2 / 52.2 V) prevents cells from staying too high,
-  // avoiding premature 0 A cutoffs that force Deye into Standby.
-  uint16_t stop_mv = is_bal ? CELL_EMERGENCY_OV_MV : profile_charge_stop_mv;
-  uint16_t reenable_mv = is_bal ? (CELL_EMERGENCY_OV_MV - 50) : profile_charge_reenable_mv;
-  if (agg_max_cell_mv >= stop_mv) {
-    charge_cell_ov_inhibit = true;
-  } else if (charge_cell_ov_inhibit) {
-    // Release on passive voltage drop below reenable threshold OR on significant discharge current:
-    // DIP5=OFF uses 10.0 A so 1-3 A inverter hunting never toggles Charge <-> Discharge; DIP5=ON uses 2.0 A.
-    float ov_release_a = (dip_applied_code & DIP_FORCED_BALANCE_MASK) ? 2.0f : 10.0f;
-    bool discharge_release = bms_is_discharging(ov_release_a) && (agg_max_cell_mv < CELL_PHYSICAL_OV_WARN_CONFIRM_MV);
-    if (agg_max_cell_mv < reenable_mv || discharge_release) {
-      charge_cell_ov_inhibit = false;
-    }
   }
 
   if (charge_temp_inhibit || charge_cell_ov_inhibit || pack_imbalance_inhibit) {
@@ -1915,6 +1929,7 @@ static void bms_aggregate_data(void) {
         pack_telem[i].online = false;
         pack_telem[i].charge_ok = false;
         pack_telem[i].discharge_ok = false;
+        pack_telem[i].in_standby = false;
         if (fast_poll_enabled && sweep_seen_mask != 0) {
           // Pack switched off while others remain online: prune from fast loop and prioritize in BG probe.
           fast_poll_mask &= ~(1U << i);
@@ -2004,7 +2019,11 @@ static void bms_aggregate_data(void) {
           delta = -8;
         soc_ema_x8 += delta;
       } else {
-        soc_ema_x8 += (target_x8 - soc_ema_x8) / 8;
+        int16_t diff = target_x8 - soc_ema_x8;
+        int16_t step = diff / 8;
+        if (step == 0 && diff != 0)
+          step = (diff > 0) ? 1 : -1;
+        soc_ema_x8 += step;
       }
     }
     bms_soc = (uint8_t)((soc_ema_x8 + 4) / 8);
@@ -2054,18 +2073,23 @@ static void bms_aggregate_data(void) {
   // within the 6-miss debounce window never cause transient DCL/CCL drops (e.g. 400A -> 300A -> 400A).
   uint8_t debounced_charge_packs = 0;
   uint8_t debounced_discharge_packs = 0;
+  uint8_t debounced_standby_packs = 0;
   for (uint8_t i = 0; i < 16U; i++) {
     if (pack_telem[i].online) {
       if (pack_telem[i].charge_ok)
         debounced_charge_packs++;
       if (pack_telem[i].discharge_ok)
         debounced_discharge_packs++;
+      if (pack_telem[i].in_standby)
+        debounced_standby_packs++;
     }
   }
   if (debounced_charge_packs > effective_packs)
     debounced_charge_packs = effective_packs;
   if (debounced_discharge_packs > effective_packs)
     debounced_discharge_packs = effective_packs;
+  if (debounced_standby_packs > effective_packs)
+    debounced_standby_packs = effective_packs;
 
   // Asymmetry Debounce (3 consecutive sweeps):
   // Filter out transient packet jitter or brief RS485 delays without flapping CCL.
@@ -2118,23 +2142,32 @@ static void bms_aggregate_data(void) {
 
   bool forced = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
 
+  // Update thermal/cell-OV inhibits before evaluating Standby so cold/fault inhibits
+  // never get bypassed and never falsely latch bank_all_packs_standby.
+  uint16_t target_ccl = calculate_charge_limit(charge_packs);
+  discharge_current_limit = calculate_discharge_limit(discharge_packs);
+
   // Multi-pack Standby state machine with robust anti-hunting hysteresis:
   uint16_t standby_reenable_mv = profile_charge_reenable_mv;
   float standby_release_a = forced ? 1.5f : 10.0f;
   bool discharge_exit = bms_is_discharging(standby_release_a);
-  if (effective_packs > 0 && charge_packs == 0 && !discharge_exit) {
+  if (effective_packs > 0 && charge_packs == 0 &&
+      debounced_standby_packs == effective_packs && !charge_temp_inhibit && !discharge_exit) {
     bank_all_packs_standby = true;
   } else if (bank_all_packs_standby) {
     // Exit Standby:
-    // 1) Active discharge flow into household loads (10.0 A when DIP5=OFF to prevent 1-2 A hunting; 1.5 A in DIP5 swing)
-    // 2) OR confirmed natural cell relaxation below safe re-enable floor
-    if ((agg_max_cell_mv > 0 && agg_max_cell_mv < standby_reenable_mv) || discharge_exit) {
+    // 1) Thermal inhibit took over (cold/hot failsafe must own CAN SOC)
+    // 2) Active discharge flow into household loads (10.0 A when DIP5=OFF; 1.5 A in DIP5 swing)
+    // 3) OR confirmed natural cell relaxation below safe re-enable floor
+    if (charge_temp_inhibit ||
+        (agg_max_cell_mv > 0 && agg_max_cell_mv < standby_reenable_mv) ||
+        discharge_exit) {
       bank_all_packs_standby = false;
     }
   }
-
-  uint16_t target_ccl = bank_all_packs_standby ? 0 : calculate_charge_limit(charge_packs);
-  discharge_current_limit = calculate_discharge_limit(discharge_packs);
+  if (bank_all_packs_standby) {
+    target_ccl = 0;
+  }
 
   if (!forced) {
     // Normal operation (DIP5 = OFF): NO oscillation/swing.
@@ -2208,9 +2241,9 @@ static void bms_aggregate_data(void) {
   // Slew Rate Limiter for charge_current_limit:
   // Immediate 0 A shutoff for safety trips (Zero Latency Hardware Safety):
   // Immediate 0 A shutoff for safety trips & confirmed full-pack Standby:
-  if (target_ccl == 0 && (charge_cell_ov_inhibit || charge_temp_inhibit ||
-                          pack_imbalance_inhibit || can_protect_b1 ||
-                          bank_all_packs_standby)) {
+  if (target_ccl == 0 && (charge_packs == 0 || charge_cell_ov_inhibit ||
+                          charge_temp_inhibit || pack_imbalance_inhibit ||
+                          can_protect_b1 || bank_all_packs_standby)) {
     charge_current_limit = 0;
   } else {
     // Slew rate limiter: smooth CCL transitions to protect inverter inductors and DC capacitors
@@ -2902,6 +2935,7 @@ int main(void) {
                                : BMS_DEFAULT_TIMEOUT_MS);
     if (millis() - last_bms_response_ms > comm_timeout_ms) {
       agg_reset(); // не змішувати старі накопичення з новими після відновлення
+      sweep_seen_mask = 0;
       bms_data_valid = false;
       bms_voltage = BATTERY_VOLTAGE_DEFAULT;
       bms_current = BATTERY_CURRENT_DEFAULT;
@@ -2940,6 +2974,7 @@ int main(void) {
         pack_telem[i].protect_active = false;
         pack_telem[i].charge_ok = false;
         pack_telem[i].discharge_ok = false;
+        pack_telem[i].in_standby = false;
         pack_miss_count[i] = 0;
       }
       bank_max_cell_mv = 0;
