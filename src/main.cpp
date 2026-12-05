@@ -327,44 +327,16 @@ static uint8_t calc_adaptive_soc(uint16_t avg_cell_mv, uint16_t min_cell_mv,
 // DIP1 OFF, DIP2 OFF (Vision): CVL 54.0 V; DIP2 ON (Victron priority): CVL 53.2 V.
 // DIP1 ON, DIP2 OFF (Float): CVL 51.0 V with gentle 2 A trickle from 3400 mV;
 // adaptive balance Float Hold (52.2 V) runs at most once per 14 days (90 min cap).
-// DIP5 ON: pulse balancing swing ("гойдалка") around 52.2 V (54.0↔52.2/51.5, 53.2↔52.2/51.5, or 52.2↔51.0).
-#define BAL_AUTO_ENABLED 1 // verdict (A) 18.10.2026: weak cell #7 confirmed
-#define BAL_SPREAD_HIGH_MV 100     // anomaly bucket (>= 100 mV): retry in 24 h
-#define BAL_SPREAD_MED_MV 40       // regular spread bucket (40..100 mV): retry in 72 h
-#define BAL_SPREAD_EXIT_MV 40      // session success target (spread <= 40 mV, matches hardware BMS 40 mV comparator threshold)
-#define BAL_TREND_DELTA_MV_12H 5   // 5 mV over 12 h == 10 mV/24 h -> HIGH
-#define BAL_INTERVAL_HIGH_MS (24UL * 3600UL * 1000UL)
-#define BAL_INTERVAL_MED_MS (72UL * 3600UL * 1000UL)
-#define BAL_INTERVAL_OK_MS (30UL * 24UL * 3600UL * 1000UL)
-#define BAL_INTERVAL_DIP1_MS (14UL * 24UL * 3600UL * 1000UL) // DIP1 51.0V Float mode: balance sessions at most once every 14 days
-#define BAL_COOLDOWN_TRY_MS (12UL * 3600UL * 1000UL)
-#define BAL_COOLDOWN_DIP1_MS (7UL * 24UL * 3600UL * 1000UL)   // DIP1 Float mode: 7 days cooldown after unreached spread
-#define BAL_COOLDOWN_OUTAGE_MS (1UL * 3600UL * 1000UL)
-#define BAL_MIN_SOC_START 85
-#define BAL_TRICKLE_CELL_MV 3400   // ~90% -> 2 A per pack phase
-#define BAL_TRICKLE_A_X10 20       // 2.0 A per pack cap
+// Soft Pre-taper, DIP5 manual pulse swing ("гойдалка"), and bank safety current limits.
+// Automatic timer/schedule-based balancing has been removed; balancing is manual-only via DIP5 = ON.
 #define BAL_PRE_TAPER_CELL_MV 3420 // Soft Pre-taper: start throttling before steep LiFePO4 knee
-#define BAL_HOLD_CELL_MV 3560      // Float hold trigger: max cell reaches 3.56 V
-#define BAL_HOLD_RELEASE_MV 3530   // Float hold release: max cell relaxes below 3.53 V
-#define BAL_HOLD_A_X10 50          // 5.0 A per pack holding cap during float hold (< 3.55 V)
-#define BAL_HOLD_FINE_CELL_MV 3550 // Fine float hold threshold (>= 3.55 V -> 2.0 A per pack)
-#define BAL_HOLD_FINE_A_X10 20     // 2.0 A per pack fine trickle during float hold
-#define BAL_BANK_MAX_TOTAL_CCL_X10 50 // 5.0 A max total bank charge current during Float Hold
-#define BAL_BANK_FINE_TOTAL_CCL_X10 20 // 2.0 A max total bank charge current when max cell >= 3.55 V
+#define BAL_HOLD_A_X10 50          // 5.0 A per pack cap during DIP5 manual balancing (< fine_hold_mv)
+#define BAL_HOLD_FINE_CELL_MV 3550 // Fine hold threshold (>= 3.55 V -> 2.0 A per pack)
+#define BAL_HOLD_FINE_A_X10 20     // 2.0 A per pack fine trickle during DIP5 manual balancing
+#define BAL_BANK_MAX_TOTAL_CCL_X10 50 // 5.0 A max total bank charge current during DIP5 balancing
+#define BAL_BANK_FINE_TOTAL_CCL_X10 20 // 2.0 A max total bank charge current when max cell >= fine_hold_mv
 #define BANK_PROTECT_ASYMMETRY_CCL_X10 50 // 5.0 A absolute total bank limit when >= 1 pack in bank has charge protect
-#define CELL_EMERGENCY_OV_MV 3620  // Hard emergency cutoff during balance session
-#define BAL_NO_PROGRESS_MS (90UL * 60UL * 1000UL)
-#define BAL_SESSION_MAX_MS (8UL * 3600UL * 1000UL)
-#define BAL_SESSION_DIP1_MAX_MS (90UL * 60UL * 1000UL) // DIP1 Float mode: strict 90 min max balance window before returning to 51.0V
-#define BAL_START_I_MAX_A 1.0f     // start only when not discharging
-#define BAL_OUTAGE_I_MIN_A 1.5f    // sustained discharge -> pause/abort session
-#define BAL_OUTAGE_CONFIRM_MS 60000UL // 60 s sustained discharge before pausing session
-#define BAL_PAUSE_MAX_MS (30UL * 60UL * 1000UL) // 30 min max Smart Pause window
-#define BAL_PAUSE_MIN_SOC 85       // keep paused session alive only if SOC >= 85% (matches BAL_MIN_SOC_START)
-#define BAL_EXIT_STREAK 3          // consecutive aggregates with spread <= exit
-#define BAL_TEMP_MIN_C TEMP_CHARGE_MIN_C
-#define BAL_TEMP_MAX_C 45.0f
-#define BAL_HIST_HOURS 24          // hourly spread history for trend
+#define CELL_EMERGENCY_OV_MV 3620  // Hard emergency cutoff during DIP5 manual balancing
 
 // 0x359 Pylontech v2.0.6 Protection & Alarm bit definitions
 // Byte 0 bit 0 (0x01) is Reserved; bit 1 (0x02) = Cell/Module Over-Voltage
@@ -582,36 +554,9 @@ static uint16_t profile_charge_stop_mv = CELL_CHARGE_STOP_MV;
 static uint16_t profile_charge_reenable_mv = CELL_CHARGE_REENABLE_MV;
 static uint16_t profile_charge_current_per_pack_x10 = CHARGE_CURRENT_LIMIT_PER_PACK_X10;
 
-// Active thresholds seen by calculate_charge_limit(): a running balance
-// session swaps the 90% profile taper for the full-charge triple, otherwise
-// they mirror the current DIP profile.
-static uint16_t calc_taper_start_mv = CELL_TAPER_START_MV;
-static uint16_t calc_charge_stop_mv = CELL_CHARGE_STOP_MV;
-static uint16_t calc_charge_reenable_mv = CELL_CHARGE_REENABLE_MV;
-
-// Balance session engine state
-static bool bal_session_active = false;
-static bool bal_session_forced = false;
-static bool bal_trickle = false;
-static bool bal_float_hold = false;
+// Manual DIP5 pulse balancing swing state
 static bool bal_swing_discharge_phase = false;
 static uint32_t bal_swing_phase_start_ms = 0;
-static uint16_t sweep_balance_mask = 0;
-static bool bal_manual_prev = false;
-static bool bal_forced_prev = false;
-static uint32_t bal_last_success_ms = 0;
-static uint32_t bal_cooldown_until_ms = 0;
-static uint32_t bal_session_start_ms = 0;
-static uint32_t bal_last_improve_ms = 0;
-static uint16_t bal_best_spread_mv = 0xFFFF;
-static uint8_t bal_exit_streak = 0;
-static uint32_t bal_outage_start_ms = 0;
-static bool bal_session_paused = false;
-static uint32_t bal_pause_start_ms = 0;
-static uint8_t bal_prev_packs = 0;
-static uint16_t bal_hist_mv[BAL_HIST_HOURS];
-static uint8_t bal_hist_n = 0;
-static uint32_t bal_last_hist_ms = 0;
 
 // Fast polling state (Smart Plug & Play always active)
 static bool fast_poll_enabled = true;
@@ -1130,11 +1075,11 @@ static void bms_poll_step(uint32_t now) {
   case BMS_FSM_IDLE: {
     if (now - last_bms_start >= BMS_POLL_PERIOD_MS && now - last_bms_finish >= BMS_POLL_GAP_MS) {
       last_bms_start = now;
-      // Standby prevention during active balance sessions (charge phase only):
+      // Standby prevention during DIP5 manual balancing (charge phase only):
       // Periodically (every ~3 seconds) send FC06 round-robin across active packs
       // to keep Charge MOSFET alive/awake without disturbing micro-discharge phase.
-      if ((bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0)) &&
-          !bal_session_paused && !bal_swing_discharge_phase &&
+      if (((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) &&
+          !bal_swing_discharge_phase &&
           (now - last_wakeup_send_ms >= 3000)) {
         static uint8_t wakeup_addr_index = 0;
         uint16_t active_mask = (fast_poll_enabled && fast_poll_mask != 0)
@@ -1382,10 +1327,6 @@ static bool bms_parse_response(uint8_t expected_addr) {
   uint16_t reg_error   = 0;
   if (data_bytes >= 58)
     reg_error = ((uint16_t)uart_rx_buffer[59] << 8) | uart_rx_buffer[60];
-  if (data_bytes >= 78) {
-    uint16_t reg_balance = ((uint16_t)uart_rx_buffer[79] << 8) | uart_rx_buffer[80];
-    sweep_balance_mask |= reg_balance;
-  }
 
   uint8_t pack_idx = expected_addr - 1;
 
@@ -1404,7 +1345,7 @@ static bool bms_parse_response(uint8_t expected_addr) {
   }
 
   // Cross-validate with physical measurements to reject transient Boot Latch flags (Q17):
-  // Confirmation uses physical threshold CELL_PHYSICAL_OV_CONFIRM_MV (3600 mV), NOT calc_charge_stop_mv,
+  // Confirmation uses physical threshold CELL_PHYSICAL_OV_CONFIRM_MV (3600 mV), NOT profile_charge_stop_mv,
   // so that activating the 90% software taper profile never generates false emergency cell OV alarms.
   // In Pylontech/Deye protocol, Cell OV / Pack OV Protect are fatal trip conditions that shut down
   // EPS/backup inverter output. Charge cutoff is cleanly and safely handled via CCL=0 and 0x35C flags (0x80=0).
@@ -1562,7 +1503,7 @@ static bool bms_parse_response(uint8_t expected_addr) {
       dip_is_float_profile(dip_applied_code)
           ? 3380
           : (dip_is_victron_profile(dip_applied_code) ? 3480 : 3520);
-  bool is_bal = bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0);
+  bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
   bool standby_zero_current = ((reg_status & 0x0001U) == 0U) &&
                               (raw_current >= -50 && raw_current <= 50);
   if (!is_bal && pack_max_cell_mv >= standby_cell_thresh_mv &&
@@ -1660,25 +1601,19 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
   }
 
   uint32_t per_pack_x10 = profile_charge_current_per_pack_x10;
-  bool is_bal = bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0);
+  bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
   uint16_t fine_hold_mv =
       dip_is_float_profile(dip_applied_code)
           ? 3440
           : (dip_is_victron_profile(dip_applied_code) ? 3500 : BAL_HOLD_FINE_CELL_MV);
-  // Balance/manual top-off phase: cap at 2.0 A per pack (or 5.0 A / 2.0 A during float hold)
-  // so passive balancing gets hours of gentle CV time instead of a rushed stop at the threshold.
+  // DIP5 manual balancing: cap at 5.0 A/pack (or 2.0 A/pack near top)
+  // so passive balancing gets gentle CV time instead of a rushed stop.
   if (is_bal) {
-    if (bal_float_hold || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0)) {
-      uint32_t hold_cap_x10 = (agg_max_cell_mv >= fine_hold_mv)
-                                  ? BAL_HOLD_FINE_A_X10
-                                  : BAL_HOLD_A_X10;
-      if (per_pack_x10 > hold_cap_x10)
-        per_pack_x10 = hold_cap_x10;
-    } else if (bal_trickle && per_pack_x10 > BAL_TRICKLE_A_X10) {
-      per_pack_x10 = BAL_TRICKLE_A_X10;
-    }
-  } else if (bal_trickle && per_pack_x10 > BAL_TRICKLE_A_X10) {
-    per_pack_x10 = BAL_TRICKLE_A_X10;
+    uint32_t hold_cap_x10 = (agg_max_cell_mv >= fine_hold_mv)
+                                ? BAL_HOLD_FINE_A_X10
+                                : BAL_HOLD_A_X10;
+    if (per_pack_x10 > hold_cap_x10)
+      per_pack_x10 = hold_cap_x10;
   }
   uint32_t max_current_x10 = per_pack_x10 * pack_count;
 
@@ -1706,11 +1641,11 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
   }
 
   // Cell voltage cut-off:
-  // In a balance session, hard cutoff is pushed to CELL_EMERGENCY_OV_MV (3620 mV)
-  // because float-hold voltage regulation (52.2 V) prevents cells from staying too high,
+  // In DIP5 manual balancing, hard cutoff is pushed to CELL_EMERGENCY_OV_MV (3620 mV)
+  // because swing regulation (53.2 / 52.2 V) prevents cells from staying too high,
   // avoiding premature 0 A cutoffs that force Deye into Standby.
-  uint16_t stop_mv = is_bal ? CELL_EMERGENCY_OV_MV : calc_charge_stop_mv;
-  uint16_t reenable_mv = is_bal ? (CELL_EMERGENCY_OV_MV - 50) : calc_charge_reenable_mv;
+  uint16_t stop_mv = is_bal ? CELL_EMERGENCY_OV_MV : profile_charge_stop_mv;
+  uint16_t reenable_mv = is_bal ? (CELL_EMERGENCY_OV_MV - 50) : profile_charge_reenable_mv;
   if (agg_max_cell_mv >= stop_mv) {
     charge_cell_ov_inhibit = true;
   } else if (charge_cell_ov_inhibit) {
@@ -1768,8 +1703,8 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
     }
   }
 
-  if (is_bal && (bal_float_hold || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0))) {
-    // Total bank current ceiling during Float Hold balancing:
+  if (is_bal) {
+    // Total bank current ceiling during DIP5 manual balancing:
     // Cap at 5.0 A total (or 2.0 A total when fine hold is active)
     uint32_t bank_hold_ceiling_x10 = (agg_max_cell_mv >= fine_hold_mv)
                                         ? BAL_BANK_FINE_TOTAL_CCL_X10
@@ -1781,7 +1716,7 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
   }
 
   // Soft Pre-taper: start smooth deceleration at 3.420 V before steep LiFePO4 knee and KEEP cap active
-  // into the linear taper window (>= calc_taper_start_mv) so CCL never jumps 10x back to 50 A/pack.
+  // into the linear taper window (>= profile_taper_start_mv) so CCL never jumps 10x back to 50 A/pack.
   if (agg_max_cell_mv >= BAL_PRE_TAPER_CELL_MV) {
     uint32_t pre_taper_cap_x10 = (uint32_t)50 * pack_count; // cap at 5.0 A per pack
     if (max_current_x10 > pre_taper_cap_x10) {
@@ -1789,16 +1724,16 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
     }
   }
 
-  if (agg_max_cell_mv <= calc_taper_start_mv)
+  if (agg_max_cell_mv <= profile_taper_start_mv)
     return (uint16_t)max_current_x10;
 
-  if (agg_max_cell_mv >= calc_charge_stop_mv)
+  if (agg_max_cell_mv >= profile_charge_stop_mv)
     return 0;
 
   // Damped linear taper with minimum maintenance floor (min(3.0 A, max_current_x10)) to prevent cycling without exceeding safety ceiling
   uint32_t calculated_taper = (uint32_t)(max_current_x10 *
-                                         (calc_charge_stop_mv - agg_max_cell_mv) /
-                                         (calc_charge_stop_mv - calc_taper_start_mv));
+                                         (profile_charge_stop_mv - agg_max_cell_mv) /
+                                         (profile_charge_stop_mv - profile_taper_start_mv));
   uint32_t floor_current_x10 = (max_current_x10 < 30U) ? max_current_x10 : 30U;
   if (calculated_taper < floor_current_x10) {
     calculated_taper = floor_current_x10;
@@ -1865,317 +1800,13 @@ static uint16_t calculate_discharge_limit(uint8_t pack_count) {
   return (uint16_t)max_current_x10;
 }
 
-// ===== Balance session engine (17.10.2026, updated 11.11.2026) =====
-// DIP1 OFF, DIP2 OFF (Vision 54.0 V) / DIP2 ON (Victron 53.2 V): auto sessions
-// open on cell-spread analysis: full thresholds + 2 A per pack cap.
-// DIP1 ON, DIP2 OFF (Float 51.0 V): 2 A trickle from 3400 mV;
-// adaptive Float Hold (52.2 V) runs at most once per 14 days (90 min cap).
-// Sessions exit on spread convergence (<= 40 mV), BMS loss,
-// sustained discharge (grid outage > 60 s -> Smart Pause up to 30 min), no progress or timeout.
-
-static void balance_session_end(bool success, uint32_t cooldown_until) {
-  bal_session_active = false;
-  bal_session_forced = false;
-  bal_session_paused = false;
-  bal_trickle = false;
-  bal_float_hold = false;
-  bal_exit_streak = 0;
-  bal_outage_start_ms = 0;
-  if (success)
-    bal_last_success_ms = millis();
-  bal_cooldown_until_ms = cooldown_until;
-}
-
-static void balance_on_bms_lost(void) {
-  if (bal_session_active || bal_session_paused)
-    balance_session_end(false, millis() + BAL_COOLDOWN_OUTAGE_MS);
-}
-
-static void balance_hist_push(uint16_t spread, uint32_t now) {
-  if (bal_last_hist_ms != 0 && (now - bal_last_hist_ms) < 3600000UL)
-    return;
-  bal_last_hist_ms = now;
-  if (bal_hist_n < BAL_HIST_HOURS) {
-    bal_hist_mv[bal_hist_n++] = spread;
-  } else {
-    memmove(&bal_hist_mv[0], &bal_hist_mv[1],
-            (BAL_HIST_HOURS - 1) * sizeof(uint16_t));
-    bal_hist_mv[BAL_HIST_HOURS - 1] = spread;
-  }
-}
-
-// >=5 mV growth over 12 h == 10 mV/day -> anomaly regardless of the bucket.
-static bool balance_trend_high(void) {
-  if (bal_hist_n < 13)
-    return false;
-  return ((int32_t)bal_hist_mv[bal_hist_n - 1] -
-          (int32_t)bal_hist_mv[bal_hist_n - 13]) >= BAL_TREND_DELTA_MV_12H;
-}
-
-static void balance_update(uint8_t packs) {
-  bool manual = dip_is_float_profile(dip_applied_code);
-  bool forced = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
-  uint32_t now = millis();
-  bool have_cells = (agg_max_cell_mv != 0) && (agg_min_cell_mv != 0xFFFF) &&
-                    (agg_max_cell_mv >= agg_min_cell_mv);
-  uint16_t spread =
-      have_cells ? (uint16_t)(agg_max_cell_mv - agg_min_cell_mv) : 0;
-
-  if (have_cells)
-    balance_hist_push(spread, now);
-
-  // Saturate elapsed time since last success at BAL_INTERVAL_OK_MS (30 days)
-  // so 49.7-day uint32_t millis() wraparound never resets a due interval.
-  if ((now - bal_last_success_ms) > BAL_INTERVAL_OK_MS) {
-    bal_last_success_ms = now - BAL_INTERVAL_OK_MS;
-  }
-
-  // DIP5 Forced Pulse Balancing Swing (PC6 / SW5):
-  // When DIP5 is ON, engage forced pulse balancing bypassing auto timers/cooldowns.
-  if (forced) {
-    if (!bal_forced_prev) {
-      bal_forced_prev = true;
-      bal_session_forced = true;
-      bal_session_start_ms = now;
-      bal_swing_discharge_phase = false;
-      bal_swing_phase_start_ms = now;
-      bal_exit_streak = 0;
-      bal_outage_start_ms = 0;
-      bal_best_spread_mv = 0xFFFF;
-      bal_last_improve_ms = now;
-    }
-    bal_session_active = true;
-    bal_session_paused = false;
-    bal_float_hold = true;
-    bal_trickle = true;
-  } else if (!forced && bal_forced_prev) {
-    bal_forced_prev = false;
-    bal_session_forced = false;
-    bal_swing_discharge_phase = false;
-    bal_swing_phase_start_ms = 0;
-    balance_session_end(false, now + BAL_COOLDOWN_TRY_MS);
-  }
-
-  // DIP1 float profile transitions: switching 51.0 V ON aborts an active
-  // auto session (unless forced by DIP5); leaving it returns behind a cooldown.
-  if (!forced) {
-    if (manual && !bal_manual_prev) {
-      bal_session_active = false;
-      bal_session_paused = false;
-      bal_manual_prev = true;
-    } else if (!manual && bal_manual_prev) {
-      bal_session_active = false;
-      bal_session_paused = false;
-      bal_manual_prev = false;
-      bal_cooldown_until_ms = now + BAL_COOLDOWN_TRY_MS;
-    }
-  }
-
-  // Smart Pause & Resume handling: if an auto session was paused by a grid outage / discharge
-  // or a pack hardware protect event, resume if conditions normalize within 30 min and SOC >= 85%;
-  // otherwise abort cleanly. (Forced DIP5 clears bal_session_paused immediately above.)
-  if (bal_session_paused) {
-    if (bms_soc < BAL_PAUSE_MIN_SOC || (now - bal_pause_start_ms) >= BAL_PAUSE_MAX_MS) {
-      balance_session_end(false, now + BAL_COOLDOWN_OUTAGE_MS);
-    } else if (bms_current < BAL_START_I_MAX_A && !charge_cell_ov_inhibit && !charge_temp_inhibit && !bank_any_pack_protect) {
-      uint32_t paused_dur = now - bal_pause_start_ms;
-      bal_session_paused = false;
-      bal_session_active = true;
-      bal_session_start_ms += paused_dur;
-      bal_last_improve_ms = now;
-      bal_outage_start_ms = 0;
-    }
-  }
-
-  if (bal_session_active) {
-    // Active BMS Protect Mode (Status Protect / Hardware error):
-    // For auto sessions: pause session if real protect event.
-    // For forced balancing (DIP5 ON): do NOT pause on routine standby/protect status.
-    if (!forced && bank_any_pack_protect) {
-      bal_session_active = false;
-      bal_session_paused = true;
-      bal_pause_start_ms = now;
-      bal_trickle = false;
-      bal_float_hold = false;
-      bal_outage_start_ms = 0;
-      calc_taper_start_mv = profile_taper_start_mv;
-      calc_charge_stop_mv = profile_charge_stop_mv;
-      calc_charge_reenable_mv = profile_charge_reenable_mv;
-      return;
-    }
-
-    // Sustained discharge (>= 60 s real time) = grid outage or heavy load -> Smart Pause (auto mode only).
-    if (!forced && bms_current > BAL_OUTAGE_I_MIN_A) {
-      if (bal_outage_start_ms == 0) {
-        bal_outage_start_ms = now;
-      } else if ((now - bal_outage_start_ms) >= BAL_OUTAGE_CONFIRM_MS) {
-        bal_session_active = false;
-        bal_session_paused = true;
-        bal_pause_start_ms = now;
-        bal_trickle = false;
-        bal_float_hold = false;
-        bal_outage_start_ms = 0;
-        calc_taper_start_mv = profile_taper_start_mv;
-        calc_charge_stop_mv = profile_charge_stop_mv;
-        calc_charge_reenable_mv = profile_charge_reenable_mv;
-        return;
-      }
-    } else {
-      bal_outage_start_ms = 0;
-    }
-
-    if (forced) {
-      bal_float_hold = true;
-      bal_trickle = true;
-      calc_taper_start_mv = CELL_TAPER_START_MV;
-      calc_charge_stop_mv = CELL_CHARGE_STOP_MV;
-      calc_charge_reenable_mv = CELL_CHARGE_REENABLE_MV;
-      // In forced manual mode (DIP5 ON), maintain Float Hold 52.2 V continuously
-      if (spread <= BAL_SPREAD_EXIT_MV) {
-        if (bal_exit_streak < 255)
-          bal_exit_streak++;
-      } else {
-        bal_exit_streak = 0;
-      }
-      return;
-    }
-
-    // Top-off phase: min cell reached ~90% -> 2 A per pack cap
-    // (applied by calculate_charge_limit() through bal_trickle).
-    bal_trickle = (agg_min_cell_mv != 0xFFFF) &&
-                  (agg_min_cell_mv >= BAL_TRICKLE_CELL_MV);
-
-    // Dynamic Float Hold: when max cell reaches 3.56 V, clamp requested voltage
-    // to 52.2 V to prevent emergency cell OV while maintaining gentle balance current.
-    // In DIP1 manual 90% mode: maintain Float Hold 52.2 V throughout the entire balance session.
-    if (manual) {
-      bal_float_hold = true;
-      bal_trickle = true;
-    } else {
-      if (agg_max_cell_mv != 0 && agg_max_cell_mv >= BAL_HOLD_CELL_MV) {
-        bal_float_hold = true;
-      } else if (bal_float_hold && agg_max_cell_mv < BAL_HOLD_RELEASE_MV) {
-        bal_float_hold = false;
-      }
-    }
-
-    if (bal_trickle) {
-      if (bal_best_spread_mv == 0xFFFF) {
-        bal_best_spread_mv = spread;
-        bal_last_improve_ms = now;
-      } else if (spread < bal_best_spread_mv) {
-        bal_best_spread_mv = spread;
-        bal_last_improve_ms = now;
-      } else if ((now - bal_last_improve_ms) >= BAL_NO_PROGRESS_MS) {
-        // Balancing not helping (possible weak cell) -> back off.
-        balance_session_end(false, now + BAL_COOLDOWN_TRY_MS);
-        return;
-      }
-    }
-
-    if (spread <= BAL_SPREAD_EXIT_MV) {
-      if (++bal_exit_streak >= BAL_EXIT_STREAK) {
-        balance_session_end(true, now);
-        return;
-      }
-    } else {
-      bal_exit_streak = 0;
-    }
-
-  // In-session duration limit:
-  // In DIP1 Float mode (51.0 V): strict 90 min window prevents eternal 52.2V float if a weak pack cannot converge to 40mV.
-  uint32_t session_max_ms = manual ? BAL_SESSION_DIP1_MAX_MS : BAL_SESSION_MAX_MS;
-  uint32_t cooldown_fail_ms = manual ? (now + BAL_COOLDOWN_DIP1_MS) : (now + BAL_COOLDOWN_TRY_MS);
-  if ((now - bal_session_start_ms) >= session_max_ms) {
-    balance_session_end(false, cooldown_fail_ms);
-    return;
-  }
-
-    // In-session thresholds: full-charge triple so the 54 V session is not
-    // cut by the 90% profile stop; the existing 3600 mV OV inhibit stays
-    // as the hard guard.
-    calc_taper_start_mv = CELL_TAPER_START_MV;
-    calc_charge_stop_mv = CELL_CHARGE_STOP_MV;
-    calc_charge_reenable_mv = CELL_CHARGE_REENABLE_MV;
-    return;
-  }
-
-  // Not in a session: active thresholds mirror the DIP profile.
-  calc_taper_start_mv = profile_taper_start_mv;
-  calc_charge_stop_mv = profile_charge_stop_mv;
-  calc_charge_reenable_mv = profile_charge_reenable_mv;
-  bal_trickle = manual && have_cells &&
-                (agg_min_cell_mv >= BAL_TRICKLE_CELL_MV);
-
-  if (!BAL_AUTO_ENABLED || bal_session_paused)
-    return;
-  if (!bms_data_valid)
-    return;
-
-  // Pack composition change (a pack was switched on/off) -> HIGH session due.
-  if (bal_prev_packs != 0 && packs != bal_prev_packs)
-    bal_last_success_ms = now - BAL_INTERVAL_HIGH_MS;
-  bal_prev_packs = packs;
-
-  if (bms_soc < BAL_MIN_SOC_START)
-    return;
-  if (bms_current >= BAL_START_I_MAX_A)
-    return;
-  if (charge_cell_ov_inhibit || charge_temp_inhibit || pack_imbalance_inhibit)
-    return;
-  if (agg_temp_min < BAL_TEMP_MIN_C || agg_temp_max > BAL_TEMP_MAX_C)
-    return;
-  if ((int32_t)(now - bal_cooldown_until_ms) < 0)
-    return;
-
-  // Severity: spread bucket + 12 h trend.
-  // In DIP1 Float mode: balance sessions allowed at most once every 14 days so 51.0V is strictly respected!
-  uint32_t interval;
-  if (manual)
-    interval = BAL_INTERVAL_DIP1_MS;
-  else if ((spread >= BAL_SPREAD_HIGH_MV) || balance_trend_high())
-    interval = BAL_INTERVAL_HIGH_MS;
-  else if (spread >= BAL_SPREAD_MED_MV)
-    interval = BAL_INTERVAL_MED_MS;
-  else
-    interval = BAL_INTERVAL_OK_MS;
-
-  if ((now - bal_last_success_ms) < interval)
-    return;
-
-  // Already well balanced: renew the interval instead of burning a session.
-  if (spread <= BAL_SPREAD_EXIT_MV) {
-    bal_last_success_ms = now;
-    return;
-  }
-
-  // Start a session.
-  bal_session_active = true;
-  bal_session_paused = false;
-  bal_session_start_ms = now;
-  bal_exit_streak = 0;
-  bal_outage_start_ms = 0;
-  bal_best_spread_mv = 0xFFFF;
-  bal_last_improve_ms = now;
-  if (manual) {
-    bal_float_hold = true;
-    bal_trickle = true;
-  } else {
-    bal_trickle = false;
-    bal_float_hold = false;
-  }
-  calc_taper_start_mv = CELL_TAPER_START_MV;
-  calc_charge_stop_mv = CELL_CHARGE_STOP_MV;
-  calc_charge_reenable_mv = CELL_CHARGE_REENABLE_MV;
-}
-
 // LED1 (PC13):
 // - Diagnostic fault blink codes (2..5 flashes + 1.4 s pause) when protection/warning is active:
 //     2 blinks = Cell UV warning / cut-off
 //     3 blinks = Temperature inhibit (cold/hot) or pack protection active (0x6FBC / r28)
 //     4 blinks = Severe cell (>400 mV) or inter-pack (>3.0 V) voltage imbalance
 //     5 blinks = BMS RS-485 communication lost
-// - 1 Hz slow blink = active or paused balance session (auto or DIP5 pulse swing)
+// - 1 Hz slow blink = DIP5 manual pulse balancing active (DIP5 ON)
 // - Solid ON = 51.0 V Float option (DIP1 ON when DIP2 OFF)
 // - OFF = 54.0 V (Vision) / 53.2 V (Victron DIP2) normal operation.
 static void balance_led_tick(uint32_t now) {
@@ -2220,7 +1851,7 @@ static void balance_led_tick(uint32_t now) {
   }
   blink_step = 0;
 
-  if ((dip_applied_code & DIP_FORCED_BALANCE_MASK) || bal_session_active || bal_session_paused) {
+  if (dip_applied_code & DIP_FORCED_BALANCE_MASK) {
     if ((now - last_toggle) >= 500) {
       last_toggle = now;
       on = !on;
@@ -2475,9 +2106,6 @@ static void bms_aggregate_data(void) {
   sweep_mos_ot_protect = false;
   sweep_sc_protect = false;
   sweep_low_capacity_warn = false;
-  sweep_balance_mask = 0;
-
-  balance_update(effective_packs);
 
   // Passive Dynamic CCL & DCL: count only packs whose charge and discharge paths are capable.
   // If 1 of 2 packs has charge MOSFET off/standby, CCL scales to 1 pack (15A/50A)
@@ -2510,12 +2138,10 @@ static void bms_aggregate_data(void) {
 
   if (!forced) {
     // Normal operation (DIP5 = OFF): NO oscillation/swing.
-    // Keep CVL steady at the active profile voltage (or 52.2 V only during an active auto balance float hold).
+    // Keep CVL steady at the active profile voltage.
     bal_swing_discharge_phase = false;
     bal_swing_phase_start_ms = 0;
-    charge_voltage_limit = (bal_session_active && bal_float_hold)
-                               ? CHARGE_VOLTAGE_LIMIT_FLOAT_HOLD
-                               : profile_charge_voltage_limit;
+    charge_voltage_limit = profile_charge_voltage_limit;
   } else {
     // Pulse balancing swing (DIP5 = ON): micro-charge <-> micro-discharge around 52.2 V.
     uint32_t swing_now = millis();
@@ -2879,9 +2505,9 @@ static void send_all_frames(void) {
     if (!bms_is_discharging(1.0f)) {
       can_soc = 100;
     }
-  } else if (bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0)) {
-    // During active balance session: protect inverter from jumping to Standby on SOC=100.
-    // Retain cell-based OCV calculation, capped at 98% until session completes successfully.
+  } else if ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) {
+    // During DIP5 manual balancing: protect inverter from jumping to Standby on SOC=100.
+    // Retain cell-based OCV calculation, capped at 98% until DIP5 is turned OFF.
     if (can_soc > 98)
       can_soc = 98;
   } else if (charge_cell_ov_inhibit || (bms_soc >= 99 && charge_current_limit == 0)) {
@@ -2932,7 +2558,7 @@ static void send_all_frames(void) {
   memset(data, 0, 8);
   uint8_t req_flags = 0x00;
   if (bms_data_valid && !pack_imbalance_inhibit) {
-    if (bal_session_active || ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0)) {
+    if ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) {
       if (!charge_temp_inhibit && charge_current_limit > 0)
         req_flags |= (0x80 | 0x08);
     } else {
@@ -3202,13 +2828,8 @@ static void dip_charge_profile_apply(uint8_t code) {
                      ? CHARGE_VOLTAGE_LIMIT_VICTRON
                      : profile_charge_voltage_limit);
     }
-  } else if (!(bal_session_active && bal_float_hold)) {
+  } else {
     charge_voltage_limit = profile_charge_voltage_limit;
-  }
-  if (!bal_session_active && !(code & DIP_FORCED_BALANCE_MASK)) {
-    calc_taper_start_mv = profile_taper_start_mv;
-    calc_charge_stop_mv = profile_charge_stop_mv;
-    calc_charge_reenable_mv = profile_charge_reenable_mv;
   }
   dip_applied_code = code;
   pcs_mode_apply(code);       // DIP3: mirror (OFF) vs inverter bridge (ON)
@@ -3280,7 +2901,6 @@ int main(void) {
                                ? 10500UL
                                : BMS_DEFAULT_TIMEOUT_MS);
     if (millis() - last_bms_response_ms > comm_timeout_ms) {
-      balance_on_bms_lost(); // an auto session cannot run blind
       agg_reset(); // не змішувати старі накопичення з новими після відновлення
       bms_data_valid = false;
       bms_voltage = BATTERY_VOLTAGE_DEFAULT;
