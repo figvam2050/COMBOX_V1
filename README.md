@@ -4,7 +4,7 @@
 
 Прошивка PlatformIO для мікроконтролера **GD32F305RCT6** (Cortex-M4F, 256K Flash, 96K RAM), яка виконує роль інтелектуального шлюзу між акумуляторним банком **Vision V-LFP48100 (15S LiFePO4)** та гібридним інвертором **Deye** (протокол CAN Lithium Mode 00: фірмовий `DY001` V3.3 або класичний `Pylontech CAN v2.0.6`, 500 кбіт/с).
 
-Єдине джерело коду прошивки — [`src/main.cpp`](src/main.cpp) (3016 рядків, чистий FSM, без RTOS).
+Єдине джерело коду прошивки — [`src/main.cpp`](src/main.cpp) (3363 рядки, чистий FSM, без RTOS).
 
 ---
 
@@ -104,7 +104,8 @@
 | **Інженерні довідники** | [`PORT_MAPPING.md`](PORT_MAPPING.md) | Апаратний мапінг плати V1.3 (`GD32F305`), розпіновка RJ45/кабелів, `DIP1..5`, `LED1..6`, таймінги шин |
 | | [`VISION_BMS_PROTOCOL.md`](VISION_BMS_PROTOCOL.md) | Архітектура та протокол BMS Vision (`V10R18`): FSM, `BMS_TOOLS`, повна карта регістрів `0..135` |
 | | [`DEYE_INVERTER_CAN_RS485.md`](DEYE_INVERTER_CAN_RS485.md) | Протоколи інвертора Deye: Pylontech/V3.3 CAN `500 кбіт/с`, прямий RS485 `REV1.30`, `PCS-485`, `Solarman` |
-| | [`SAFETY_AND_ALARMS.md`](SAFETY_AND_ALARMS.md) | Захисні пороги, 3-рівнева класифікація аварій, мапінг бітів `r25..r28` ↔ `0x359`/`0x35C`, коди `LED1` |
+| | [`SAFETY_AND_ALARMS.md`](SAFETY_AND_ALARMS.md) | Захисні пороги, 3-рівнева класифікація аварій, мапінг бітів `r25..r28` ↔ `0x359`/`0x35C`, коди `LED1`, коди `Li-BMS` Deye |
+| | [`ALARMS_SIMULATION_TEST.md`](ALARMS_SIMULATION_TEST.md) | Ізольована тестова прошивка `genericGD32F305_alarm_test` та результати живого тесту 16 сценаріїв аварій на Deye (`09.12.2026`) |
 | | [`BALANCE_AUTO.md`](BALANCE_AUTO.md) | Профілі `54.0 / 53.2 / 51.0 В`, Pre-Taper `3420 мВ`, ручна гойдалка `DIP5 = ON` |
 | **Журнал і беклог** | [`PROJECT_HISTORY.md`](PROJECT_HISTORY.md) | Хронологія розробки (`08.10..19.11.2026`), польові тести з Deye, аудит комірок, матриця `Q1–Q26` |
 | | [`UNRESOLVED_PROPOSALS.md`](UNRESOLVED_PROPOSALS.md) | Пріоритезований беклог відкритих пропозицій та 12 непорушних інженерних табу |
@@ -121,18 +122,20 @@
 ## 2. Збірка та інструменти
 
 ```bash
-pio run          # збірка обох env + generate_hex.py копіює артефакти
-pio run -e genericGD32F305      # лише автономна збірка (перезаписує compiled_firmware/)
-pio run -e genericGD32F305_app  # лише образ під заводським bootloader'ом (compiled_firmware_app/)
+pio run          # збірка всіх env + generate_hex.py копіює артефакти
+pio run -e genericGD32F305             # лише автономна бойова збірка (compiled_firmware/)
+pio run -e genericGD32F305_app         # лише образ під заводським bootloader'ом (compiled_firmware_app/)
+pio run -e genericGD32F305_alarm_test  # ізольована стендова прошивка симуляції аварій (compiled_firmware_alarm_test/)
 ```
 
-- **Два режими прошивки**:
+- **Три режими прошивки**:
   - `genericGD32F305` — автономний образ на `0x08000000`, **стирає заводський bootloader** (відновлення: [`original_firmware/combobox_bkp_40000.bin`](original_firmware/combobox_bkp_40000.bin) → 0x08000000 через ST-Link/DAPLink).
   - `genericGD32F305_app` — образ на **`0x08004000`** (регіон **192 КБ**): ST-Link/DAPLink пише лише область застосунку, заводський bootloader `0x08000000..0x08003FFF` зберігається. `generate_hex.py` автоматично прописує магічний dword `G5RC` на зсуві `0x150` (bootloader перевіряє `0x08004150` та валідність початкового SP).
+  - `genericGD32F305_alarm_test` — окрема автономна збірка (`0x08000000`, `-D ALARM_TEST_MODE=1`) для живої перевірки реакції інвертора на 16 аварійних сценаріїв `DIP 1..4` і протоколи `DY001`/`PYLON` (`DIP 5`); артефакти в `compiled_firmware_alarm_test/`.
 - **Автоматичне визначення програматора (ST-Link / DAPLink)**: завдяки пре-скрипту [`detect_probe.py`](detect_probe.py) PlatformIO перед завантаженням опитує USB-шину. Якщо виявлено WeAct DAPLink (CMSIS-DAP) — автоматично активується `upload_protocol = cmsis-dap` (швидкість SWD 4 МГц); якщо ST-Link — `upload_protocol = stlink`. Обидва типи відладчиків працюють без ручного редагування конфігурації.
-- **Актуальні характеристики збірки (19.11.2026, `pio run`, обидва env):**
-  - **Flash**: **24 916 Б** у `.bin` (у звіті `pio run` — `24 416 Б`, `9.3%` від `256 КБ`; `12.7%` від `192 КБ` області App).
-  - **RAM**: **4 152 Б** (`data + bss` за `arm-none-eabi-size`, `4.2%` від `96 КБ`; у звіті `pio run` — `2 600 Б`, `5.3%` від `48 КБ` STM32F103RC).
+- **Актуальні характеристики збірки (09.12.2026, `pio run`):**
+  - Бойові `genericGD32F305` / `genericGD32F305_app`: **Flash** — **`22 236 Б`** (`8.5%` від 256 КБ), **RAM** — **`2 528 Б`** (`5.1%`).
+  - Стендова `genericGD32F305_alarm_test`: **Flash** — **`22 448 Б`** (`8.6%`), **RAM** — **`2 524 Б`** (`5.1%`).
 - **⚠️ `pio run` перезаписує `compiled_firmware/firmware.bin/.hex`** — перед збіркою зробіть бекап, якщо поточний бінарник потрібен.
 - `compiled_firmware/firmware.bin` і `.hex` оновлюються автоматично після кожного білда.
 - Історична порівняльна збірка (dpsk8) займала 8716 Б Flash / 1140 Б RAM.
