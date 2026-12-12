@@ -366,10 +366,14 @@ def main():
         f.write(full_html)
     print(f"✓ HTML згенеровано: {HTML_PATH}")
 
-    # Пошук браузера Chrome для експорту в PDF
+    # Пошук браузера Chrome / Edge для експорту в PDF
     chrome_paths = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         "google-chrome",
         "chromium",
     ]
@@ -388,12 +392,15 @@ def main():
             "--no-pdf-header-footer",
             HTML_PATH,
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=60)
-        if res.returncode == 0 and os.path.exists(PDF_PATH):
-            size_kb = os.path.getsize(PDF_PATH) / 1024
-            print(f"✓ PDF успішно створено: {PDF_PATH} ({size_kb:.1f} КБ)")
-        else:
-            print("Не вдалося запустити автоматичний друк через Chrome. Відкрийте USER_MANUAL.html у браузері та натисніть Cmd+P -> Зберегти як PDF.")
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=60)
+            if res.returncode == 0 and os.path.exists(PDF_PATH):
+                size_kb = os.path.getsize(PDF_PATH) / 1024
+                print(f"✓ PDF успішно створено: {PDF_PATH} ({size_kb:.1f} КБ)")
+            else:
+                print("Не вдалося запустити автоматичний друк через Chrome. Відкрийте USER_MANUAL.html у браузері та натисніть Cmd+P -> Зберегти як PDF.")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"Помилка експорту PDF через браузер ({e}). Відкрийте USER_MANUAL.html у браузері та натисніть Cmd+P -> Зберегти як PDF.")
     else:
         print("Браузер Chrome не знайдено. Відкрийте USER_MANUAL.html у браузері та натисніть Cmd+P -> Зберегти як PDF.")
 

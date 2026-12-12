@@ -44,10 +44,15 @@ def candidates(buf: bytes) -> list:
     fc = buf[1]
     if fc & 0x80:
         return [5]
-    if fc in (0x01, 0x02, 0x03, 0x04):
+    if fc in (0x01, 0x02):
         out = [8]  # request
-        if len(buf) >= 3:
+        if len(buf) >= 3 and 1 <= buf[2] <= 190:
             out.append(5 + buf[2])  # response: bytecount
+        return out
+    if fc in (0x03, 0x04):
+        out = [8]  # request
+        if len(buf) >= 3 and buf[2] > 0 and (buf[2] % 2 == 0) and buf[2] <= 190:
+            out.append(5 + buf[2])  # response: even bytecount up to 95 regs
         return out
     if fc in (0x05, 0x06):
         return [8]
@@ -124,9 +129,14 @@ def decode_vision(regs: list) -> str:
 
 
 def decode_regs_ascii(regs: list) -> str:
-    s = "".join(chr(r >> 8) + chr(r & 0xFF) for r in regs)
-    printable = sum(1 for c in s if 32 <= ord(c) < 127)
-    return f"ASCII='{s}'" if s and printable >= len(s) * 0.7 else None
+    raw = "".join(chr(r >> 8) + chr(r & 0xFF) for r in regs).rstrip("\x00")
+    if not raw:
+        return None
+    printable = sum(1 for c in raw if 32 <= ord(c) < 127)
+    if printable < len(raw) * 0.7:
+        return None
+    safe = "".join(c if 32 <= ord(c) < 127 else "." for c in raw)
+    return f"ASCII='{safe}'"
 
 
 def decode_response(start, qty, regs):
@@ -177,9 +187,11 @@ class Sniffer:
             self.emit(t, "WRITE", f"addr=0x{addr:02X} FC{fc:02X} !! unexpected write", frame)
         elif fc in (0x01, 0x02, 0x03, 0x04) and len(frame) >= 5:
             st["resp"] += 1
-            start, qty = self.last_req.get(addr, (None, None))
+            start, qty = self.last_req.pop(addr, (None, None))
             if frame[2] % 2 == 0 and frame[1] in (0x03, 0x04):
                 regs = regs_of(frame)
+                if qty is not None and len(regs) != qty:
+                    start, qty = None, None
                 text = f"addr=0x{addr:02X} {decode_response(start, qty, regs)}"
             else:
                 text = f"addr=0x{addr:02X} bitcount={frame[2]}"
@@ -257,6 +269,15 @@ def run_selftest() -> int:
     fc03_req = bytes([0x01, 0x03, 0x00, 0x00, 0x00, 0x1C])
     fc03_req += modbus_crc16(fc03_req).to_bytes(2, "little")
     assert _is_duplicate_frame(fc03_req, fc03_req), "consecutive identical FC03 must be dropped"
+    # 0xFF noise byte_count must not stall waiting 260 bytes before valid request
+    ff_frames, ff_drop, ff_rest = extract_frames(b"\x01\x03\xFF" + fc03_req)
+    assert ff_frames == [fc03_req] and ff_drop == 3 and ff_rest == b"", (ff_frames, ff_drop, ff_rest)
+    # Mismatched response length against popped last_req must not decode with stale start=0x0050
+    out_m = []
+    sn_m = Sniffer(out_m)
+    sn_m.handle(0.0, mk_req(1, 0x0050, 2))
+    sn_m.handle(0.1, mk_resp(1, regs))
+    assert "addr=0x01 V=49.45" in out_m[-1], out_m[-1]
 
     print("selftest OK")
     return 0
@@ -304,7 +325,7 @@ def main() -> int:
     for h in header:
         print(h)
 
-    ser = serial.Serial(args.port, args.baud, timeout=0.02)
+    ser = serial.Serial(args.port, args.baud, timeout=0.004)
     sn = Sniffer(out_lines)
     buf = b""
 
@@ -319,32 +340,35 @@ def main() -> int:
 
     last_rx = time.monotonic()
     t0 = time.monotonic()
-    deadline = t0 + args.duration if args.duration else None
+    deadline = t0 + args.duration if args.duration is not None else None
     dropped = 0
     dropped_bursts = 0
     dropped_dups = 0
+    prev_batch_t = 0.0
+    prev_frame = None
 
-    def handle_batch(frames, batch_t, elapsed):
+    def handle_batch(frames, batch_t):
         # Some RS485 USB adapters replay a stale RX FIFO burst when the port
         # is opened: thousands of byte-identical frames arriving far faster
         # than the line baud allows. Drop whole batches over the physical
         # frame rate, and consecutive byte-identical frames (which the two
         # masters can never emit back-to-back on a healthy bus).
-        nonlocal dropped_bursts, dropped_dups
-        phys_cap = int(elapsed * (args.baud / 10) / 9) + 64
+        nonlocal dropped_bursts, dropped_dups, prev_batch_t, prev_frame
+        dt_batch = max(batch_t - prev_batch_t, 0.05)
+        prev_batch_t = batch_t
+        phys_cap = int(dt_batch * (args.baud / 10) / 9) + 64
         if len(frames) > phys_cap:
             dropped_bursts += 1
-            msg = (f"# dropped burst: {len(frames)} frames at t={elapsed:.3f}s "
+            msg = (f"# dropped burst: {len(frames)} frames at t={batch_t:.3f}s "
                    f"(physical cap {phys_cap}) — stale adapter buffer replay")
             print(msg, flush=True)
             out_lines.append(msg)
             return
-        prev = None
         for f in frames:
-            if _is_duplicate_frame(f, prev):
+            if _is_duplicate_frame(f, prev_frame):
                 dropped_dups += 1
                 continue
-            prev = f
+            prev_frame = f
             sn.handle(batch_t, f)
 
     try:
@@ -353,13 +377,13 @@ def main() -> int:
                 break
             data = ser.read(256)
             now = time.monotonic()
-            if buf and now - last_rx >= SILENCE_S:
-                frames, drop, buf = extract_frames(buf)
-                dropped += drop
-                handle_batch(frames, now - t0, now - t0)
             if data:
                 buf += data
                 last_rx = now
+            elif buf and (now - last_rx >= SILENCE_S):
+                frames, drop, buf = extract_frames(buf)
+                dropped += drop
+                handle_batch(frames, now - t0)
     except KeyboardInterrupt:
         pass
     except serial.SerialException as e:
@@ -368,8 +392,7 @@ def main() -> int:
         if buf:
             frames, drop, _ = extract_frames(buf)
             dropped += drop
-            te = time.monotonic() - t0
-            handle_batch(frames, te, te)
+            handle_batch(frames, time.monotonic() - t0)
         sn.summary(time.monotonic() - t0)
         if dropped:
             print(f"# dropped/corrupt bytes: {dropped}")

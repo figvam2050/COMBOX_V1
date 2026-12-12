@@ -12,7 +12,8 @@
  *     3V3->VCC, GND->GND(+bus GND), TX->GPIO5, RX->GPIO4 (CAN_*_GPIO).
  *
  * Bus side (COM-Box PCS-CAN RJ45): pin 8 = CANH, pin 7 = CANL, pin 1 = GND.
- * Listen-only: the sniffer never ACKs and never transmits.
+ *  Arduino Nano + MCP2515: MCP_LISTENONLY (passive, never ACKs or transmits).
+ *  ESP32 TWAI: TWAI_MODE_NORMAL (generates CAN ACK for standalone bench with COM-Box).
  * Output: raw hex dump + decode of 0x351/0x355/0x356/0x359/0x35C/0x35E/0x305.
  */
 
@@ -36,8 +37,13 @@ static void can_begin(void) {
   twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
-  while (twai_driver_install(&g_config, &t_config, &f_config) != ESP_OK ||
-         twai_start() != ESP_OK) {
+  for (;;) {
+    if (twai_driver_install(&g_config, &t_config, &f_config) == ESP_OK) {
+      if (twai_start() == ESP_OK) {
+        break;
+      }
+      twai_driver_uninstall();
+    }
     Serial.println(F("TWAI init fail, retrying..."));
     delay(500);
   }
@@ -132,7 +138,12 @@ static const uint32_t STATS_PERIOD_MS = 5000;
 static uint32_t frames_total = 0;
 static uint32_t frames_window = 0;
 static uint32_t stats_ms = 0;
-static uint32_t boot_ms = 0;
+
+static void print_hex2(uint8_t v) {
+  if (v < 0x10)
+    Serial.print('0');
+  Serial.print(v, HEX);
+}
 
 static uint16_t u16le(const uint8_t *b) {
   return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
@@ -140,7 +151,10 @@ static uint16_t u16le(const uint8_t *b) {
 
 static int16_t i16le(const uint8_t *b) { return (int16_t)u16le(b); }
 
-static void decode_known(uint32_t id, const uint8_t *buf, uint8_t len) {
+static void decode_known(uint32_t id, bool ext, const uint8_t *buf, uint8_t len) {
+  if (ext)
+    return;
+  static bool seen_dy001 = true;
   switch (id) {
   case 0x351:
     if (len >= 8) {
@@ -177,33 +191,61 @@ static void decode_known(uint32_t id, const uint8_t *buf, uint8_t len) {
     break;
   case 0x359:
     if (len >= 7) {
-      Serial.print(F(" | prot="));
-      Serial.print(buf[0], HEX);
-      Serial.print(buf[1], HEX);
-      Serial.print(buf[2], HEX);
-      Serial.print(buf[3], HEX);
-      Serial.print(F(" packs="));
-      Serial.print(buf[4]);
-      Serial.print(F(" mark="));
-      Serial.write(buf[5]);
-      Serial.write(buf[6]);
+      if (seen_dy001) {
+        Serial.print(F(" | P="));
+        print_hex2(buf[0]);
+        print_hex2(buf[1]);
+        print_hex2(buf[2]);
+        print_hex2(buf[3]);
+        Serial.print(F(" A="));
+        print_hex2(buf[4]);
+        print_hex2(buf[5]);
+        Serial.print(F(" E="));
+        print_hex2(buf[6]);
+      } else {
+        Serial.print(F(" | prot="));
+        print_hex2(buf[0]);
+        print_hex2(buf[1]);
+        Serial.print(F(" alrm="));
+        print_hex2(buf[2]);
+        print_hex2(buf[3]);
+        Serial.print(F(" packs="));
+        Serial.print(buf[4]);
+        Serial.print(F(" mark="));
+        for (uint8_t i = 5; i < 7; i++) {
+          Serial.write((buf[i] >= 32 && buf[i] < 127) ? (char)buf[i] : '.');
+        }
+      }
     }
     break;
   case 0x35C:
     if (len >= 2) {
       Serial.print(F(" | flags="));
-      Serial.print(buf[0], HEX);
-      Serial.print(buf[1], HEX);
+      print_hex2(buf[0]);
+      print_hex2(buf[1]);
     }
     break;
   case 0x35E:
     if (len >= 5) {
-      Serial.print(F(" | brand=\""));
-      for (uint8_t i = 0; i < len && i < 8; i++) {
-        if (buf[i] >= 32 && buf[i] < 127)
-          Serial.write(buf[i]);
+      if (memcmp(buf, "DY001", 5) == 0) {
+        seen_dy001 = true;
+      } else if (memcmp(buf, "PYLON", 5) == 0) {
+        seen_dy001 = false;
       }
-      Serial.print('"');
+      if (len >= 8 && memcmp(buf, "DY001", 5) == 0) {
+        Serial.print(F(" | DY001 packs="));
+        Serial.print(buf[5]);
+        Serial.print(F(" cap="));
+        Serial.print(u16le(&buf[6]) / 10.0f, 1);
+        Serial.print(F("Ah"));
+      } else {
+        Serial.print(F(" | brand=\""));
+        for (uint8_t i = 0; i < len && i < 8; i++) {
+          if (buf[i] >= 32 && buf[i] < 127)
+            Serial.write(buf[i]);
+        }
+        Serial.print('"');
+      }
     }
     break;
   case 0x305:
@@ -268,7 +310,7 @@ static void print_frame(uint32_t now, uint32_t id, bool ext, uint8_t len,
       Serial.print('0');
     Serial.print(buf[i], HEX);
   }
-  decode_known(id, buf, len);
+  decode_known(id, ext, buf, len);
   Serial.println();
 }
 
@@ -285,7 +327,6 @@ void setup() {
   can_begin();
   Serial.println(F("up. Raw hex + decode of 0x351/355/356/359/35C/35E/305"));
 
-  boot_ms = millis();
   stats_ms = millis();
 }
 

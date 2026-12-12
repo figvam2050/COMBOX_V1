@@ -77,7 +77,7 @@ def modbus_crc16(data: bytes) -> int:
 
 def parse_hex_line(line: str) -> bytes:
     """Hex-рядок (пробіли/коми/0x…/по одному символу) → bytes."""
-    s = re.sub(r"0x", " ", line)
+    s = re.sub(r"0[xX]", " ", line)
     s = re.sub(r"[,\t]", " ", s)
     parts = s.split()
     if len(parts) == 1 and len(parts[0]) > 2 and len(parts[0]) % 2 == 0:
@@ -111,7 +111,7 @@ def decode_response(frame: bytes) -> dict:
         "temp_a": s16(reg(frame, REG_TEMP_A)),
         "temp_c": float(s16(reg(frame, REG_TEMP))),
         "temp_b": s16(reg(frame, REG_TEMP_B)),
-        "soc_pct": reg(frame, REG_SOC) & 0xFF,
+        "soc_pct": reg(frame, REG_SOC),
         "soh_pct": reg(frame, REG_SOH) & 0xFF,
         "cell_count_reg": reg(frame, REG_CELL_COUNT),
         "pack_100ah_reg": reg(frame, REG_PACK_100AH),
@@ -183,13 +183,22 @@ def verify_queries(src: str) -> int:
         if len(rows) != 16:
             print(f"FAIL: у таблиці {table_name} {len(rows)} рядків, очікувалося 16")
             return 1
+        expected = {
+            "BMS_QUERY_TABLE": (0x03, 0x0000, 0x0027),
+            "BMS_SEARCH_QUERY_TABLE": (0x03, 0x0069, 0x0017),
+            "BMS_WAKEUP_QUERY_TABLE": (0x06, 0x002A, 0x0001),
+        }
+        exp_fc, exp_start, exp_qty = expected[table_name]
         fails = 0
-        for row in rows:
+        for idx, row in enumerate(rows):
             vals = [int(x, 16) for x in row.split(",")]
             frame = bytes(vals)
             rx = (frame[-1] << 8) | frame[-2]
             calc = modbus_crc16(frame[:-2])
-            ok = rx == calc
+            start_v = (frame[2] << 8) | frame[3]
+            qty_v = (frame[4] << 8) | frame[5]
+            ok = (rx == calc and frame[0] == idx + 1 and frame[1] == exp_fc
+                  and start_v == exp_start and qty_v == exp_qty)
             fails += 0 if ok else 1
             print(f"  {'OK ' if ok else 'FAIL'} addr 0x{frame[0]:02X}  {' '.join(f'{b:02X}' for b in frame)}  CRC {rx:04X}")
         print(f"{table_name}: {16 - fails}/16 валідні")
@@ -325,20 +334,24 @@ def main(argv: list[str]) -> int:
         return verify_queries(SRC_MAIN.read_text())
 
     frames: list[bytes] = []
-    if cmd == "-":
-        if len(argv) < 3:
-            print("FAIL: після '-' подайте hex-рядок")
-            return 2
-        frames.append(parse_hex_line(argv[2]))
-    else:
-        path = Path(cmd)
-        if not path.exists():
-            print(f"FAIL: файл не знайдено: {path}")
-            return 2
-        for line in path.read_text().splitlines():
-            line = line.split("#")[0].strip()
-            if line:
-                frames.append(parse_hex_line(line))
+    try:
+        if cmd == "-":
+            if len(argv) < 3:
+                print("FAIL: після '-' подайте hex-рядок")
+                return 2
+            frames.append(parse_hex_line(argv[2]))
+        else:
+            path = Path(cmd)
+            if not path.exists():
+                print(f"FAIL: файл не знайдено: {path}")
+                return 2
+            for line in path.read_text().splitlines():
+                line = line.split("#")[0].strip()
+                if line:
+                    frames.append(parse_hex_line(line))
+    except ValueError as e:
+        print(f"FAIL: некоректний hex ({e})")
+        return 2
 
     rc = 0
     for i, frame in enumerate(frames, 1):

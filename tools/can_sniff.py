@@ -161,7 +161,15 @@ FLAGS_MAP = [
 
 
 def decode_flags(val: int, mapping: list) -> str:
-    matches = [name for mask, name in mapping if (val & mask) != 0]
+    matches = []
+    mapped_mask = 0
+    for mask, name in mapping:
+        mapped_mask |= mask
+        if (val & mask) != 0:
+            matches.append(name)
+    unmapped = val & ~mapped_mask
+    if unmapped:
+        matches.append(f"0x{unmapped:02X}")
     return ", ".join(matches) if matches else "None"
 
 
@@ -196,12 +204,16 @@ def parse_slcan_line(line: str) -> Optional[CanFrame]:
             data = bytes.fromhex(line[10:10 + dlc * 2])
             return CanFrame(can_id=can_id, is_extended=True, is_rtr=False, dlc=dlc, data=data, raw=line)
         elif cmd == 'r':  # Standard RTR frame
+            if len(line) != 5:
+                return None
             can_id = int(line[1:4], 16)
             dlc = int(line[4])
             if not (0 <= dlc <= 8):
                 return None
             return CanFrame(can_id=can_id, is_extended=False, is_rtr=True, dlc=dlc, data=b"", raw=line)
         elif cmd == 'R':  # Extended RTR frame
+            if len(line) != 10:
+                return None
             can_id = int(line[1:9], 16)
             dlc = int(line[9])
             if not (0 <= dlc <= 8):
@@ -222,7 +234,7 @@ def detect_proto_hint(f: CanFrame, current_proto: str) -> str:
             return "pylon"
     if cid in (0x361, 0x363, 0x364, 0x371) or (0x110 <= cid <= 0x65F and (cid & 0xFF0) in (0x110, 0x150, 0x200, 0x400, 0x500, 0x600, 0x650)):
         return "deye"
-    if cid == 0x359 and len(d) >= 7 and d[5:7] == b"PN":
+    if cid == 0x359 and len(d) == 8 and d[5:7] == b"PN" and 1 <= d[4] <= 16 and d[7] == 0:
         return "pylon"
     return current_proto
 
@@ -231,6 +243,12 @@ def decode_can_frame(f: CanFrame, proto: str = "deye") -> str:
     """Декодує CAN-кадр протоколу Deye V3.3 (DY001) або Pylontech у зрозумілий текст."""
     cid = f.can_id
     d = f.data
+
+    if f.is_rtr:
+        return f"RTR (DLC={f.dlc})"
+    if f.is_extended:
+        hx = " ".join(f"{b:02X}" for b in d)
+        return f"EXT_DATA [{hx}]"
 
     if cid == 0x351 and len(d) >= 8:
         cvl = u16le(d[0:2]) / 10.0
@@ -252,9 +270,9 @@ def decode_can_frame(f: CanFrame, proto: str = "deye") -> str:
         return f"BATTERY: V={v:.2f}V I={i:+.1f}A ({mode}) T={t:+.1f}°C"
 
     elif cid == 0x359 and len(d) >= 7:
-        if proto == "pylon" or d[5:7] == b"PN":
+        if proto == "pylon":
             b0, b1, b2, b3, packs = d[0], d[1], d[2], d[3], d[4]
-            marker = chr(d[5]) + chr(d[6])
+            marker = "".join(chr(b) if 32 <= b < 127 else "." for b in d[5:7])
             p_str = [decode_flags(b0, PROT_B0_MAP)] if b0 else []
             if b1:
                 p_str.append(decode_flags(b1, PROT_B1_MAP))
@@ -310,7 +328,14 @@ def decode_can_frame(f: CanFrame, proto: str = "deye") -> str:
     elif 0x110 <= cid <= 0x11F and len(d) >= 8:
         pidx = cid - 0x110
         mos = d[7]
-        return f"PACK[{pidx}]_STAT: MOS=0x{mos:02X} ({'OK' if mos else 'PROT'})"
+        if mos == 0x00:
+            state = "PROT"
+        elif mos == 0x31:
+            state = "OK"
+        else:
+            parts = [name for mask, name in ((0x01, "ONLINE"), (0x10, "CHG_OK"), (0x20, "DSG_OK")) if mos & mask]
+            state = "+".join(parts) if parts else f"0x{mos:02X}"
+        return f"PACK[{pidx}]_STAT: MOS=0x{mos:02X} ({state})"
 
     elif 0x150 <= cid <= 0x15F and len(d) >= 8:
         pidx = cid - 0x150
@@ -404,8 +429,10 @@ class SlcanBus:
             raise RuntimeError("Модуль 'pyserial' не встановлено. Виконайте: pip install pyserial")
 
         self.ser = serial.Serial(self.port, self.baudrate, timeout=0.05)
-        # 1. Закрити попередню сесію
+        # 1. Закрити попередню сесію та вимкнути часові мітки SLCAN (Z0)
         self.ser.write(b"C\r")
+        time.sleep(0.05)
+        self.ser.write(b"Z0\r")
         time.sleep(0.05)
         self.ser.read_all()
 
@@ -454,8 +481,16 @@ class SlcanBus:
                 continue
             if did_read or not self.ser or not self.ser.is_open:
                 return None, rx_buf
-            avail = getattr(self.ser, "in_waiting", 0) or 256
-            chunk = self.ser.read(min(avail, 1024))
+            avail = getattr(self.ser, "in_waiting", 0)
+            if avail > 0:
+                chunk = self.ser.read(min(avail, 1024))
+            else:
+                b1 = self.ser.read(1)
+                if b1:
+                    rest_n = getattr(self.ser, "in_waiting", 0)
+                    chunk = b1 + (self.ser.read(min(rest_n, 1023)) if rest_n > 0 else b"")
+                else:
+                    chunk = b""
             did_read = True
             if not chunk:
                 return None, rx_buf
@@ -516,6 +551,17 @@ def run_selftest() -> int:
     assert f_150 is not None and detect_proto_hint(f_150, "pylon") == "deye", "0x150 має розпізнаватися як Deye"
     assert parse_slcan_line("t35181C") is None, "Усічений кадр t35181C має відхилятися"
     assert parse_slcan_line("t3519001122334455667788") is None, "Кадр із DLC=9 має відхилятися"
+    # Регресійні тести: RTR, Extended ID, невідомі біти, явний proto=deye, частковий MOS 0x110
+    assert parse_slcan_line("r3510EXTRA") is None and parse_slcan_line("R000003510EXTRA") is None, "Зайвий хвіст RTR"
+    f_rtr = parse_slcan_line("r3514")
+    assert f_rtr is not None and decode_can_frame(f_rtr) == "RTR (DLC=4)", f_rtr
+    f_ext = parse_slcan_line("T00000356800140000EB000000")
+    assert f_ext is not None and decode_can_frame(f_ext).startswith("EXT_DATA ["), decode_can_frame(f_ext)
+    assert decode_flags(0x04, FLAGS_MAP) == "0x04", "Невідомий біт має виводитися в hex"
+    f_pn_deye = parse_slcan_line("t35980100000001504E00")
+    assert f_pn_deye is not None and decode_can_frame(f_pn_deye, proto="deye").startswith("ALARMS(DY_V33):"), decode_can_frame(f_pn_deye, proto="deye")
+    f_110_dsg = parse_slcan_line("t11080000000000000021")
+    assert f_110_dsg is not None and "(ONLINE+DSG_OK)" in decode_can_frame(f_110_dsg), decode_can_frame(f_110_dsg)
 
     print("=" * 65)
     print(f"Всі {passed} векторів успішно перевірені (100% OK).")
@@ -595,7 +641,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     t0 = time.monotonic()
-    deadline = t0 + args.duration if args.duration else None
+    deadline = t0 + args.duration if args.duration is not None else None
     rx_buf = b""
     frames_count = 0
 
@@ -607,7 +653,7 @@ def main() -> int:
     try:
         while True:
             now = time.monotonic()
-            if deadline and now >= deadline:
+            if deadline is not None and now >= deadline:
                 break
 
             frame, rx_buf = bus.read_frame(rx_buf)

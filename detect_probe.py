@@ -17,7 +17,7 @@ def detect_connected_probes():
             if vid == 0x0D28 or "daplink" in desc or "cmsis-dap" in desc:
                 if not any(x[0] == "cmsis-dap" for x in probes):
                     probes.append(("cmsis-dap", p.device, f"DAPLink (CDC {p.device})"))
-            elif vid == 0x0483 and pid in (0x374B, 0x374F, 0x3752, 0x3753, 0x3754, 0x3757):
+            elif vid == 0x0483 and pid in (0x374B, 0x374E, 0x374F, 0x3752, 0x3753, 0x3754, 0x3757):
                 if not any(x[0] == "stlink" for x in probes):
                     probes.append(("stlink", p.device, f"ST-Link V2.1/V3 (CDC {p.device})"))
     except Exception:

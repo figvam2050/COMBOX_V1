@@ -483,8 +483,9 @@ def decode_regs(regs: list) -> dict:
         return regs[i] if i < n else default
 
     cell_num = r(36) or 15
-    cells = [regs[2 + i] for i in range(16) if 2 + i < n]
-    cells = [c for c in cells[:cell_num] if c > 0] or [c for c in cells[:15] if c]
+    cells = [regs[2 + i] for i in range(min(16, cell_num)) if 2 + i < n]
+    if not cells:
+        cells = [regs[2 + i] for i in range(15) if 2 + i < n]
     alive = [c for c in cells if c > 0] or cells or [0]
     status = r(25, 0)
     low = status & 0x00FF
@@ -553,30 +554,56 @@ def parse_bus(buf: bytes):
         if i + 3 > n:
             break
         addr, fc, b2 = buf[i], buf[i + 1], buf[i + 2]
-        if fc != 0x03 or addr == 0:
+        if addr == 0 or fc not in (0x03, 0x83):
             i += 1
             continue
-        if b2 == 0x00:                       # request: start_hi=0, len 8
-            ln = 8
-            kind = "req"
-        else:                                # response: bytecount + crc
-            ln = b2 + 5
-            kind = "resp"
-        if i + ln > n:
-            break                            # incomplete
-        frame = buf[i:i + ln]
-        if crc_bytes(frame[:-2]) != frame[-2:]:
-            i += 1                           # garbage, resync
+        if fc == 0x83:
+            if i + 5 > n:
+                break
+            frame = buf[i:i + 5]
+            if crc_bytes(frame[:-2]) == frame[-2:]:
+                i += 5
+            else:
+                i += 1
             continue
-        if kind == "req":
-            start = (frame[2] << 8) | frame[3]
-            qty = (frame[4] << 8) | frame[5]
-            frames.append(("req", addr, (start, qty)))
-        else:
-            data = frame[3:-2]
-            regs = [data[j] << 8 | data[j + 1] for j in range(0, len(data) - 1, 2)]
-            frames.append(("resp", addr, regs))
-        i += ln
+        cands = []
+        if b2 > 0 and (b2 % 2 == 0) and b2 <= 190:
+            cands.append(("resp", b2 + 5))
+        if b2 <= 0x10:
+            cands.append(("req", 8))
+        if not cands:
+            i += 1
+            continue
+        matched = None
+        need_more = False
+        for kind, ln in cands:
+            if i + ln > n:
+                need_more = True
+                continue
+            frame = buf[i:i + ln]
+            if crc_bytes(frame[:-2]) != frame[-2:]:
+                continue
+            if kind == "req":
+                qty_cand = (frame[4] << 8) | frame[5]
+                if not (1 <= qty_cand <= 125):
+                    continue
+            matched = (kind, ln, frame)
+            break
+        if matched is not None:
+            kind, ln, frame = matched
+            if kind == "req":
+                start = (frame[2] << 8) | frame[3]
+                qty = (frame[4] << 8) | frame[5]
+                frames.append(("req", addr, (start, qty)))
+            else:
+                data = frame[3:-2]
+                regs = [data[j] << 8 | data[j + 1] for j in range(0, len(data) - 1, 2)]
+                frames.append(("resp", addr, regs))
+            i += ln
+            continue
+        if need_more:
+            break
+        i += 1
     return frames, buf[i:]
 
 
@@ -792,6 +819,7 @@ def get_bank_summary(packs: dict) -> dict:
             "total_current": 0.0,
             "total_power_kw": 0.0,
             "avg_soc": 0,
+            "avg_real_soc": None,
             "total_cap_remaining": 0.0,
             "min_cell_mv": None,
             "min_cell_pack": None,
@@ -1023,12 +1051,26 @@ class BmsBus:
 
     def _drop_serial(self) -> None:
         """Close and forget the serial handle so the next cycle re-opens it."""
+        with self.lock:
+            ser = self.ser
+            self.ser = None
         try:
-            if self.ser is not None:
-                self.ser.close()
+            if ser is not None:
+                ser.close()
         except Exception:
             pass
-        self.ser = None
+
+    def _is_port_connected_locked(self) -> bool:
+        """Return serial connection status safely while caller holds self.lock."""
+        if self.mock:
+            return True
+        ser = self.ser
+        if ser is None:
+            return False
+        try:
+            return bool(ser.is_open)
+        except Exception:
+            return False
 
     def _mark_offline(self, reason: str = None) -> None:
         """Mark every known pack offline without forgetting its address.
@@ -1099,15 +1141,17 @@ class BmsBus:
                 dsrdtr=False, rtscts=False, xonxoff=False,
             )
             # Сброс линий DTR/RTS для правильной инициализации донгла на Windows
-            try:
-                self.ser.dtr = False
-                self.ser.rts = False
-                time.sleep(0.05)
-                self.ser.dtr = True
-                self.ser.rts = True
-                time.sleep(0.05)
-            except Exception:
-                pass
+            # У пасивному режимі DTR/RTS не чіпаємо (строгий Read-Only сніфер).
+            if self.mode != "passive":
+                try:
+                    self.ser.dtr = False
+                    self.ser.rts = False
+                    time.sleep(0.05)
+                    self.ser.dtr = True
+                    self.ser.rts = True
+                    time.sleep(0.05)
+                except Exception:
+                    pass
             try:
                 self.ser.reset_input_buffer()
             except Exception:
@@ -1320,49 +1364,68 @@ class BmsBus:
         curr = parsed["current"]
         cells = parsed["cells"]
         now = time.time()
+        p_prev = self.packs.get(a, {})
+        prev_seen = p_prev.get("last_seen")
+        dt_pack = min(max(now - prev_seen, 0.0), 10.0) if prev_seen is not None else POLL_S
+        n_cells = len(cells)
 
-        # 1. Balancing duration tracking
+        # 1. Balancing duration tracking (grows cleanly for 16S / real elapsed dt)
         if parsed.get("balance_bits"):
+            b_list = self.bal_seconds.setdefault(a, [0.0] * max(15, n_cells))
             for b in parsed["balance_bits"]:
                 if b["on"]:
                     idx = b["n"] - 1
-                    b_list = self.bal_seconds.setdefault(a, [0.0] * 15)
-                    b_list[idx] += POLL_S
+                    if idx >= len(b_list):
+                        b_list.extend([0.0] * (idx + 1 - len(b_list)))
+                    b_list[idx] += dt_pack
 
-        # 2. Weak cell tracking (identify chronically lagging cells)
+        # 2. Weak cell tracking (real discharge/charge load + >=15 mV spread)
         alive = [c for c in cells if c > 0]
-        if len(alive) >= 15:
+        if n_cells > 0 and len(alive) >= min(15, n_cells):
             min_val = min(alive)
             max_val = max(alive)
-            for i, c in enumerate(cells[:15]):
-                st = self.cell_stats.setdefault((a, i), {"min_cnt": 0, "max_cnt": 0, "samples": 0})
-                st["samples"] += 1
-                if c == min_val and curr <= 0.5:
-                    st["min_cnt"] += 1
-                if c == max_val and curr > 0.5:
-                    st["max_cnt"] += 1
+            if (max_val - min_val) >= 15:
+                for i, c in enumerate(cells):
+                    if c <= 0:
+                        continue
+                    st = self.cell_stats.setdefault((a, i), {"min_cnt": 0, "max_cnt": 0, "samples": 0})
+                    st["samples"] += 1
+                    if c == min_val and curr < -0.5:
+                        st["min_cnt"] += 1
+                    if c == max_val and curr > 0.5:
+                        st["max_cnt"] += 1
 
         # 3. Dynamic internal resistance (R_int in mΩ) estimation on current steps
         old_i = self.prev_i.get(a)
         old_cells = self.prev_cells.get(a)
-        if old_i is not None and old_cells and len(old_cells) >= 15 and len(cells) >= 15:
-            di = abs(curr - old_i)
+        if (prev_seen is not None and 0 < (now - prev_seen) <= 5.0
+                and old_i is not None and old_cells and len(old_cells) >= n_cells and n_cells > 0):
+            di_signed = curr - old_i
+            di = abs(di_signed)
             if di >= 2.0:
-                r_list = self.rint.setdefault(a, [0.0] * 15)
-                for i in range(15):
-                    du = abs(cells[i] - old_cells[i])
-                    r_cand = du / di  # mV / A = mΩ
+                r_list = self.rint.setdefault(a, [0.0] * max(15, n_cells))
+                if len(r_list) < n_cells:
+                    r_list.extend([0.0] * (n_cells - len(r_list)))
+                for i in range(n_cells):
+                    if cells[i] <= 0 or old_cells[i] <= 0:
+                        continue
+                    du_signed = cells[i] - old_cells[i]
+                    if (du_signed * di_signed) <= 0:
+                        continue
+                    r_cand = abs(du_signed) / di  # mV / A = mΩ
                     if 0.1 <= r_cand <= 15.0:
                         if r_list[i] == 0.0:
                             r_list[i] = round(r_cand, 2)
                         else:
                             r_list[i] = round(0.8 * r_list[i] + 0.2 * r_cand, 2)
         self.prev_i[a] = curr
-        self.prev_cells[a] = list(cells[:15])
+        self.prev_cells[a] = list(cells)
 
         # Store pack state
-        p = self.packs.get(a, {})
+        p = p_prev
         dinfo = dev_info or p.get("dev_info") or {}
+        rint_default = [0.0] * max(15, n_cells)
+        bal_default = [0.0] * max(15, n_cells)
         self.packs[a] = {
             "addr": a,
             "addr_hex": f"0x{a:02X}",
@@ -1372,8 +1435,8 @@ class BmsBus:
             "raw": regs,
             "parsed": parsed,
             "dev_info": dinfo,
-            "rint": self.rint.get(a, [0.0] * 15),
-            "bal_seconds": [int(s) for s in self.bal_seconds.get(a, [0.0] * 15)],
+            "rint": self.rint.get(a, rint_default),
+            "bal_seconds": [int(s) for s in self.bal_seconds.get(a, bal_default)],
             "err": None,
         }
 
@@ -1383,15 +1446,16 @@ class BmsBus:
         if now - self.last_history_t < 1.0:
             return
         self.last_history_t = now
-        sum_data = get_bank_summary(self.packs)
-        if sum_data["online_packs"] > 0:
-            self.history.append({
-                "t": int(now),
-                "v": sum_data["avg_voltage"],
-                "i": sum_data["total_current"],
-                "p": sum_data["total_power_kw"],
-                "diff": sum_data["cell_delta_mv"],
-            })
+        with self.lock:
+            sum_data = get_bank_summary(self.packs)
+            if sum_data["online_packs"] > 0:
+                self.history.append({
+                    "t": int(now),
+                    "v": sum_data["avg_voltage"],
+                    "i": sum_data["total_current"],
+                    "p": sum_data["total_power_kw"],
+                    "diff": sum_data["cell_delta_mv"],
+                })
 
     def get_diagnostics_summary(self) -> dict:
         """Finds chronically lagging cells and summarizes internal resistance."""
@@ -1442,9 +1506,12 @@ class BmsBus:
         t_max = parsed.get("temp_max")
         sensors = parsed.get("temp_sensors") or []
         cell_temps = [t for t in sensors[:4] if -40 <= t <= 120]
-        if len(sensors) >= 2 and sensors[0] == 0 and sensors[1] == 0 and t_max not in (None, 0):
-            cell_temps = [t for t in cell_temps if t != 0]
         t_avg = parsed.get("temp_avg")
+        if len(sensors) >= 2 and any(s == 0 for s in sensors[:4]):
+            actually_cold = ((t_avg is not None and t_avg <= 1)
+                             or (t_max is not None and t_max <= 1))
+            if not actually_cold:
+                cell_temps = [t for t in cell_temps if t != 0]
         if t_avg is not None and -40 <= t_avg <= 120:
             cell_temps.append(t_avg)
         t_min = min(cell_temps) if cell_temps else t_max
@@ -1527,13 +1594,15 @@ class BmsBus:
             path = st["path"]
             cell_slots, temp_slots = st["cell_slots"], st["temp_slots"]
 
+        ts_str = datetime.now().strftime("%Y-%m-%d | %H:%M:%S")
         try:
             with self._log_write_lock:
                 new_file = not os.path.exists(path)
                 if new_file:
                     cell_slots, temp_slots = _log_slots(parsed)
                     with self.lock:
-                        st["cell_slots"], st["temp_slots"] = cell_slots, temp_slots
+                        if self.logs.get(addr) is st:
+                            st["cell_slots"], st["temp_slots"] = cell_slots, temp_slots
                 with open(path, "a", newline="", encoding="utf-8") as f:
                     w = csv.writer(f)
                     if new_file:
@@ -1542,28 +1611,30 @@ class BmsBus:
                     for kind, changes in event_rows:
                         w.writerow(build_log_values(
                             parsed, addr, cell_slots, temp_slots,
-                            log_kind=kind, changes=changes))
+                            ts=ts_str, log_kind=kind, changes=changes))
                     if work_due:
                         w.writerow(build_log_values(
                             parsed, addr, cell_slots, temp_slots,
-                            log_kind=LOG_KIND_WORK))
+                            ts=ts_str, log_kind=LOG_KIND_WORK))
             with self.lock:
-                st["rows"] += len(event_rows) + (1 if work_due else 0)
-                for kind, _ in event_rows:
-                    if kind == LOG_KIND_ALARM:
-                        st["alarm_rows"] += 1
-                    elif kind == LOG_KIND_STATE:
-                        st["state_rows"] += 1
-                if work_due:
-                    st["work_rows"] += 1
-                st["last_ts"] = datetime.now().strftime("%Y-%m-%d | %H:%M:%S")
-                if cfg["alarm"]:
-                    st["alarm_sig"] = sig
+                if self.logs.get(addr) is st and st.get("on"):
+                    st["rows"] += len(event_rows) + (1 if work_due else 0)
+                    for kind, _ in event_rows:
+                        if kind == LOG_KIND_ALARM:
+                            st["alarm_rows"] += 1
+                        elif kind == LOG_KIND_STATE:
+                            st["state_rows"] += 1
+                    if work_due:
+                        st["work_rows"] += 1
+                    st["last_ts"] = ts_str
+                    if cfg["alarm"]:
+                        st["alarm_sig"] = sig
         except Exception as e:
             self.last_err = f"log {path}: {e}"
             with self.lock:
-                st["alarm_sig"] = prev_sig
-                st["work_next_t"] = old_next
+                if self.logs.get(addr) is st:
+                    st["alarm_sig"] = prev_sig
+                    st["work_next_t"] = old_next
 
     def loop(self) -> None:
         buf = b""
@@ -1577,8 +1648,14 @@ class BmsBus:
                 if reconfig:
                     self._mode_reconfig = False
             if reconfig:
+                if cur_mode == "passive":
+                    with self.lock:
+                        self.is_scanning = False
                 if not self.mock and self.ser and self.ser.is_open:
                     try:
+                        if cur_mode == "passive":
+                            self.ser.dtr = False
+                            self.ser.rts = False
                         self.ser.timeout = self.PASSIVE_GAP_S if cur_mode == "passive" else RESP_TIMEOUT_S
                         self.ser.reset_input_buffer()
                     except Exception:
@@ -1743,10 +1820,10 @@ class BmsBus:
         """Accept passive telemetry only from FC03 start=0x0000 windows (reject BMS_TOOLS EEPROM reads like 0x002D)."""
         if not (1 <= addr <= 16):
             return False
-        last = self._passive_last_req.get(addr)
+        last = self._passive_last_req.pop(addr, None)
         if last is not None:
             start, qty = last
-            return start == 0 and len(payload) >= 28
+            return start == 0 and len(payload) == qty and qty >= 28
         return len(payload) in (28, 39)
 
     def passive_step(self, buf: bytes) -> bytes:
@@ -1860,8 +1937,7 @@ class BmsBus:
                 "port": self.port,
                 "port_source": self.port_source,
                 # True when the serial handle is open (mock counts as connected).
-                "port_connected": bool(
-                    self.mock or (self.ser is not None and self.ser.is_open)),
+                "port_connected": self._is_port_connected_locked(),
                 "mock": self.mock,
                 "baud": self.baud,
                 "log_on": bool(active_logs),
@@ -2592,7 +2668,7 @@ const ALARM_HELP_DB = {
     action: "Підключіть заряд від мережі або генератора."
   },
   "W:Float stop": {
-    cat: "Warning (0026)",
+    cat: "Protection (0027) bit 12",
     title: "Зупинка буферного режиму (Float stop)",
     level: "ok",
     levelName: "Інформаційний стан",
@@ -2825,7 +2901,7 @@ function renderTabs() {
       if (parsed.balance_bits && parsed.balance_bits.some(b => b.on)) {
         balTag = `<span class="b-tag">BAL</span>`;
       }
-      if (parsed.warning || parsed.protection || parsed.error_code) {
+      if (parsed.warning || ((parsed.protection || 0) & ~0x1000) || parsed.error_code) {
         warnTag = `<span class="al-dot" title="Активна тривога"></span>`;
       }
     }
@@ -2922,7 +2998,7 @@ function renderSummary() {
 
     const stClass = on ? (statusBitOn(d, 'Protect') ? 'bad' : 'ok') : 'bad';
     const balActive = d.balance_bits && d.balance_bits.some(b => b.on);
-    const hasAlarm = (d.warning || d.protection || d.error_code);
+    const hasAlarm = (d.warning || ((d.protection || 0) & ~0x1000) || d.error_code);
     const currStr = (d.current >= 0 ? '+' : '') + d.current.toFixed(1) + ' А';
     let diffPill = `<b style="color:var(--ok)">${d.cell_diff} mV</b>`;
     if (d.cell_diff > 80) {
@@ -3470,10 +3546,18 @@ function openReport() {
       <td>${p.online ? parsed.status_name : 'Офлайн'}</td>
     </tr>`;
   });
+  let maxCells = 15;
+  addrs.forEach(a => {
+    const p = packs[a];
+    const clen = (p && p.parsed && p.parsed.cells) ? p.parsed.cells.length : 0;
+    if (clen > maxCells) maxCells = clen;
+  });
+  let cellHdrs = '';
+  for (let i = 1; i <= maxCells; i++) cellHdrs += `<th>#${i}</th>`;
   html += `</table>
-  <div class="rep-sec">3. Матриця напруг 15S комірок (V), опір та балансування</div>
+  <div class="rep-sec">3. Матриця напруг ${maxCells}S комірок (V), опір та балансування</div>
   <div style="overflow-x:auto"><table class="rep-cells-table">
-    <tr><th>АКБ</th><th>#1</th><th>#2</th><th>#3</th><th>#4</th><th>#5</th><th>#6</th><th>#7</th><th>#8</th><th>#9</th><th>#10</th><th>#11</th><th>#12</th><th>#13</th><th>#14</th><th>#15</th><th>Δ пака</th></tr>`;
+    <tr><th>АКБ</th>${cellHdrs}<th>Δ пака</th></tr>`;
 
   addrs.forEach(a => {
     const p = packs[a];
@@ -3481,12 +3565,13 @@ function openReport() {
     if (!parsed) return;
     const cells = parsed.cells || [];
     html += `<tr><td><b>${a}</b></td>`;
-    cells.forEach((mv, idx) => {
+    for (let idx = 0; idx < maxCells; idx++) {
+      const mv = idx < cells.length ? cells[idx] : 0;
       let style = '';
-      if (mv === parsed.cell_min) style = 'background:#ffebee;font-weight:700;color:#c00;';
-      if (mv === parsed.cell_max) style = 'background:#e8f5e9;font-weight:700;color:#2e7d32;';
-      html += `<td style="${style}">${(mv / 1000).toFixed(3)}</td>`;
-    });
+      if (mv > 0 && mv === parsed.cell_min) style = 'background:#ffebee;font-weight:700;color:#c00;';
+      if (mv > 0 && mv === parsed.cell_max) style = 'background:#e8f5e9;font-weight:700;color:#2e7d32;';
+      html += `<td style="${style}">${mv > 0 ? (mv / 1000).toFixed(3) : '—'}</td>`;
+    }
     html += `<td><b>${parsed.cell_diff} mV</b></td></tr>`;
   });
   html += `</table></div>`;
@@ -3688,7 +3773,7 @@ function renderDipModalContent() {
         </div>
         <div style="background:#0d1117;padding:8px 12px;border-radius:6px;border:1px solid #30363d">
           <span style="color:var(--dim)">Макс. струм заряду (CCL):</span><br>
-          <b style="font-size:16px;color:var(--acc)">${cclBank} А</b> (${packCount} × ${cclPerPack} А)
+          <b style="font-size:16px;color:var(--acc)">${cclBank} А</b> ${dip5 ? 'макс. на банк (гойдалка DIP 5)' : `(${packCount} × ${cclPerPack} А)`}
         </div>
         <div style="background:#0d1117;padding:8px 12px;border-radius:6px;border:1px solid #30363d">
           <span style="color:var(--dim)">Фінальний дозаряд:</span><br>
@@ -3760,7 +3845,8 @@ function openInverterModal() {
   const d = latestData;
   const packs = (d && d.packs) ? d.packs : {};
   const onlineAddrs = Object.keys(packs).filter(a => packs[a].online);
-  const packCount = onlineAddrs.length || 3;
+  const offlineFallback = onlineAddrs.length === 0;
+  const packCount = onlineAddrs.length || 1;
   
   let cellCount = 15;
   for (const a of onlineAddrs) {
@@ -3789,6 +3875,7 @@ function openInverterModal() {
         <div style="color:var(--dim);font-size:12px;margin-top:4px">
           Deye · Victron · Luxpower · Growatt · Voltronic для <b>${packCount} АКБ (${cellCount}S LiFePO4, ${capAh} А·ч / ~${kwh} кВт·год)</b>
         </div>
+        ${offlineFallback ? '<div style="margin-top:6px;color:var(--warn);font-size:12px;font-weight:600">⚠️ АКБ офлайн — розрахунок показано для 1 блоку за замовчуванням</div>' : ''}
       </div>
       <button class="modal-close-btn" onclick="closeInverterModal()">✕ Закрити</button>
     </div>
@@ -4087,26 +4174,53 @@ function parseAndAnalyzeCSV(filename, text) {
     return;
   }
 
+  const arrMin = (arr, fallback = 0) => {
+    let m = Infinity;
+    for (let i = 0; i < arr.length; i++) if (arr[i] < m) m = arr[i];
+    return m === Infinity ? fallback : m;
+  };
+  const arrMax = (arr, fallback = 0) => {
+    let m = -Infinity;
+    for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
+    return m === -Infinity ? fallback : m;
+  };
+
   const addrs = Object.keys(packMap).sort();
   const startTime = rows[0].ts;
   const endTime = rows[rows.length - 1].ts;
-  const minV = Math.min(...rows.map(r => r.v));
-  const maxV = Math.max(...rows.map(r => r.v));
-  const maxCharge = Math.max(...rows.map(r => r.curr));
-  const maxDischarge = Math.min(...rows.map(r => r.curr));
+  let minV = Infinity, maxV = -Infinity, maxCharge = 0, maxDischarge = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.v < minV) minV = r.v;
+    if (r.v > maxV) maxV = r.v;
+    if (r.curr > maxCharge) maxCharge = r.curr;
+    if (r.curr < maxDischarge) maxDischarge = r.curr;
+  }
+  if (minV === Infinity) minV = 0;
+  if (maxV === -Infinity) maxV = 0;
 
   const cellStats = [];
 
   if (isAlarmLog) {
     addrs.forEach(addr => {
       const pRows = packMap[addr];
-      const mins = pRows.map(r => r.alarmInfo ? r.alarmInfo.cMin : 0).filter(m => m > 1000);
-      const maxs = pRows.map(r => r.alarmInfo ? r.alarmInfo.cMax : 0).filter(m => m > 1000);
-      const deltas = pRows.map(r => r.alarmInfo ? r.alarmInfo.delta : 0);
-      const minC = mins.length ? Math.min(...mins) : 0;
-      const maxC = maxs.length ? Math.max(...maxs) : 0;
-      const minD = deltas.length ? Math.min(...deltas) : 0;
-      const maxD = deltas.length ? Math.max(...deltas) : 0;
+      const mins = [];
+      const maxs = [];
+      const deltas = [];
+      for (let i = 0; i < pRows.length; i++) {
+        const ai = pRows[i].alarmInfo;
+        if (ai) {
+          if (ai.cMin > 1000) mins.push(ai.cMin);
+          if (ai.cMax > 1000) maxs.push(ai.cMax);
+          deltas.push(ai.delta || 0);
+        } else {
+          deltas.push(0);
+        }
+      }
+      const minC = arrMin(mins, 0);
+      const maxC = arrMax(maxs, 0);
+      const minD = arrMin(deltas, 0);
+      const maxD = arrMax(deltas, 0);
       const warns = [...new Set(pRows.map(r => r.alarmInfo ? r.alarmInfo.warn : ''))].filter(Boolean).join(', ');
       const prots = [...new Set(pRows.map(r => r.alarmInfo ? r.alarmInfo.prot : ''))].filter(Boolean).join(', ');
 
@@ -4116,6 +4230,7 @@ function parseAndAnalyzeCSV(filename, text) {
         min: minC,
         max: maxC,
         diff: maxD,
+        maxDevMv: maxD,
         rint: `Δ: ${minD}..${maxD} mV`,
         balCount: pRows.length,
         warns,
@@ -4126,10 +4241,15 @@ function parseAndAnalyzeCSV(filename, text) {
   } else if (isBankLog) {
     addrs.forEach(addr => {
       const pRows = packMap[addr];
-      const mins = pRows.map(r => r.cells[0]).filter(m => m > 1000);
-      const maxs = pRows.map(r => r.cells[1]).filter(m => m > 1000);
-      const minC = mins.length ? Math.min(...mins) : 0;
-      const maxC = maxs.length ? Math.max(...maxs) : 0;
+      const mins = [];
+      const maxs = [];
+      for (let i = 0; i < pRows.length; i++) {
+        const c0 = pRows[i].cells[0], c1 = pRows[i].cells[1];
+        if (c0 > 1000) mins.push(c0);
+        if (c1 > 1000) maxs.push(c1);
+      }
+      const minC = arrMin(mins, 0);
+      const maxC = arrMax(maxs, 0);
       const maxD = maxC > minC ? (maxC - minC) : 0;
 
       cellStats.push({
@@ -4138,6 +4258,7 @@ function parseAndAnalyzeCSV(filename, text) {
         min: minC,
         max: maxC,
         diff: maxD,
+        maxDevMv: maxD,
         rint: 'Загальна телеметрія',
         balCount: 0,
         isBankSummary: true
@@ -4150,29 +4271,48 @@ function parseAndAnalyzeCSV(filename, text) {
 
       const cellMins = new Array(nCells).fill(99999);
       const cellMaxs = new Array(nCells).fill(0);
+      const maxDevMv = new Array(nCells).fill(0);
       const balCounts = new Array(nCells).fill(0);
       const rintSamples = Array.from({ length: nCells }, () => []);
 
       for (let i = 0; i < pRows.length; i++) {
         const r = pRows[i];
+        let rowSum = 0, rowValid = 0;
         for (let c = 0; c < nCells; c++) {
           const mv = r.cells[c];
           if (mv > 1000 && mv < 5000) {
             if (mv < cellMins[c]) cellMins[c] = mv;
             if (mv > cellMaxs[c]) cellMaxs[c] = mv;
+            rowSum += mv;
+            rowValid++;
           }
           if (r.balMask & (1 << c)) {
             balCounts[c]++;
           }
         }
+        if (rowValid > 0) {
+          const rowMean = rowSum / rowValid;
+          for (let c = 0; c < nCells; c++) {
+            const mv = r.cells[c];
+            if (mv > 1000 && mv < 5000) {
+              const dev = Math.abs(mv - rowMean);
+              if (dev > maxDevMv[c]) maxDevMv[c] = Math.round(dev);
+            }
+          }
+        }
 
         if (i > 0) {
           const prev = pRows[i - 1];
-          const dI = Math.abs(r.curr - prev.curr);
-          if (dI >= 1.5 && dI <= 50.0) {
+          const tCur = Date.parse(r.ts), tPrev = Date.parse(prev.ts);
+          const dtOk = (isNaN(tCur) || isNaN(tPrev)) ? true : (tCur >= tPrev && (tCur - tPrev) <= 30000);
+          const dISigned = r.curr - prev.curr;
+          const dI = Math.abs(dISigned);
+          if (dtOk && dI >= 1.5 && dI <= 50.0) {
             for (let c = 0; c < nCells; c++) {
-              const dV = Math.abs(r.cells[c] - prev.cells[c]);
-              const rint = (dV / dI);
+              if (r.cells[c] <= 1000 || prev.cells[c] <= 1000) continue;
+              const dVSigned = r.cells[c] - prev.cells[c];
+              if ((dVSigned * dISigned) <= 0) continue;
+              const rint = Math.abs(dVSigned) / dI;
               if (rint >= 0.5 && rint <= 15.0) {
                 rintSamples[c].push(rint);
               }
@@ -4191,6 +4331,7 @@ function parseAndAnalyzeCSV(filename, text) {
           min: cellMins[c] < 99999 ? cellMins[c] : '—',
           max: cellMaxs[c] > 0 ? cellMaxs[c] : '—',
           diff,
+          maxDevMv: maxDevMv[c],
           rint: avgR,
           balCount: balCounts[c]
         });
@@ -4200,18 +4341,29 @@ function parseAndAnalyzeCSV(filename, text) {
 
   let maxBankDelta = 0;
   if (isAlarmLog) {
-    const dList = rows.map(r => r.alarmInfo ? r.alarmInfo.delta : 0);
-    maxBankDelta = dList.length ? Math.max(...dList) : 0;
+    for (let i = 0; i < rows.length; i++) {
+      const d = rows[i].alarmInfo ? (rows[i].alarmInfo.delta || 0) : 0;
+      if (d > maxBankDelta) maxBankDelta = d;
+    }
   } else if (isBankLog) {
-    const dList = rows.map(r => (r.cells[1] > r.cells[0] ? r.cells[1] - r.cells[0] : 0));
-    maxBankDelta = dList.length ? Math.max(...dList) : 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const d = r.cells[1] > r.cells[0] ? r.cells[1] - r.cells[0] : 0;
+      if (d > maxBankDelta) maxBankDelta = d;
+    }
   } else {
     rows.forEach(r => {
       if (r.cells && r.cells.length) {
-        const valid = r.cells.filter(c => c > 1000);
-        if (valid.length) {
-          const d = Math.max(...valid) - Math.min(...valid);
-          if (d > maxBankDelta) maxBankDelta = d;
+        let cMin = Infinity, cMax = -Infinity;
+        for (let i = 0; i < r.cells.length; i++) {
+          const mv = r.cells[i];
+          if (mv > 1000) {
+            if (mv < cMin) cMin = mv;
+            if (mv > cMax) cMax = mv;
+          }
+        }
+        if (cMin < Infinity && cMax > cMin && (cMax - cMin) > maxBankDelta) {
+          maxBankDelta = cMax - cMin;
         }
       }
     });
@@ -4262,7 +4414,7 @@ function renderLogAnalysisResults() {
     </div>
     <div class="bank-card">
       <div class="l">Пікові струми</div>
-      <div class="v" style="font-size:20px"><span style="color:var(--ok)">+${d.maxCharge.toFixed(1)}А</span> / <span style="color:var(--bad)">${d.maxDischarge.toFixed(1)}А</span></div>
+      <div class="v" style="font-size:20px"><span style="color:var(--ok)">+${d.maxCharge.toFixed(1)}А</span> / <span style="color:var(--bad)">${d.maxDischarge < 0 ? '-' + Math.abs(d.maxDischarge).toFixed(1) : '0.0'}А</span></div>
       <div class="subtext">Заряд / Розряд</div>
     </div>
     <div class="bank-card">
@@ -4294,8 +4446,25 @@ function renderLogAnalysisResults() {
         </tr>
       `;
     }
+    if (s.isBankSummary) {
+      const minV = (s.min === 0) ? '—' : (s.min / 1000).toFixed(3);
+      const maxV = (s.max === 0) ? '—' : (s.max / 1000).toFixed(3);
+      const statusPill = (s.diff > 80) ? '<span class="pill warn">Розбаланс</span>' : '<span class="pill ok">Норма</span>';
+      return `
+        <tr>
+          <td><b>${s.addr}</b></td>
+          <td>${s.cellNum}</td>
+          <td>${minV}</td>
+          <td>${maxV}</td>
+          <td><b>${s.diff} mV</b></td>
+          <td><b style="color:var(--acc)">${s.rint}</b></td>
+          <td><span style="color:var(--dim)">—</span></td>
+          <td>${statusPill}</td>
+        </tr>
+      `;
+    }
     const isBadR = (s.rint !== '—' && parseFloat(s.rint) > 2.8);
-    const isHighDiff = (s.diff > 250);
+    const isHighDiff = ((s.maxDevMv != null ? s.maxDevMv : s.diff) > 80);
     const statusPill = isBadR ? '<span class="pill bad">Підвищений опір</span>' :
                        (isHighDiff ? '<span class="pill warn">Розбалансована</span>' : '<span class="pill ok">Норма</span>');
     const balPill = s.balCount > 0 ? `<span class="pill warn">${s.balCount} раз</span>` : '<span style="color:var(--dim)">0</span>';
@@ -4755,12 +4924,55 @@ def selftest() -> int:
     assert tb._passive_accept_resp(1, [0] * 91) is False, "must reject EEPROM 0x002D resp"
     tb._passive_last_req[1] = (0x0000, 39)
     assert tb._passive_accept_resp(1, [0] * 39) is True, "must accept telemetry 0x0000 resp"
-    # Cold alarm signature checks coldest NTC sensor, not only temp_max
+    # Cold alarm signature checks coldest NTC sensor, not only temp_max;
+    # unused 0 C NTC slots ([22, 23, 0, 0]) must NOT falsely trigger freeze,
+    # while true cold ([0, 0, 1, 1] with temp_avg=1) must still trigger.
     cold_p = decode_regs(regs)
     cold_p["temp_max"] = 20
     cold_p["temp_avg"] = 15
     cold_p["temp_sensors"] = [-2, 18, 20, 19, 0, 0]
     assert tb._alarm_signature(cold_p)[-1] is True, "cold temp_low must trigger when any NTC <= 0C"
+    unused_ntc_p = decode_regs(regs)
+    unused_ntc_p["temp_max"] = 23
+    unused_ntc_p["temp_avg"] = 22
+    unused_ntc_p["temp_sensors"] = [22, 23, 0, 0, 22, 22]
+    assert tb._alarm_signature(unused_ntc_p)[-1] is False, "unused 0C NTC slots at +22C must not trigger cold alarm"
+    real_zero_p = decode_regs(regs)
+    real_zero_p["temp_max"] = 1
+    real_zero_p["temp_avg"] = 1
+    real_zero_p["temp_sensors"] = [0, 0, 1, 1, 5, 5]
+    assert tb._alarm_signature(real_zero_p)[-1] is True, "real 0C cold reading when temp_avg<=1 must trigger cold alarm"
+    # Zero-voltage cell keeps exact slot index (#1..#15) aligned with balance bits
+    zregs = list(regs)
+    zregs[36] = 15
+    zregs[2], zregs[3], zregs[4] = 3450, 0, 3460
+    zp = decode_regs(zregs)
+    assert len(zp["cells"]) == 15 and zp["cells"][1] == 0 and zp["cells"][2] == 3460, zp["cells"][:4]
+    # 16S balancing duration tracking must not raise IndexError on cell #16
+    r16 = list(regs)
+    r16[36] = 16
+    r16[17] = 3450
+    r16[38] = 0x8000
+    tb._update_pack_telemetry(1, r16)
+    assert len(tb.bal_seconds[1]) >= 16 and tb.bal_seconds[1][15] > 0, tb.bal_seconds[1]
+    # Idle current (I=0 A) must not accumulate false weak-cell counts
+    tb.cell_stats.clear()
+    idle_r = list(regs)
+    idle_r[1] = 0
+    idle_r[2] = 3280
+    idle_r[3] = 3350
+    tb._update_pack_telemetry(2, idle_r)
+    assert tb.cell_stats.get((2, 0), {}).get("min_cnt", 0) == 0, tb.cell_stats
+    # parse_bus parses start>=0x0100 requests and recovers from 0xFF byte_count noise
+    req100 = bytes([0x01, 0x03, 0x01, 0x00, 0x00, 0x5B])
+    req100 += crc_bytes(req100)
+    noisy_stream = b"\x01\x03\xFF" + req100
+    nf, nrest = parse_bus(noisy_stream)
+    assert ("req", 1, (0x0100, 91)) in nf and nrest == b"", (nf, nrest)
+    # _passive_accept_resp pops last_req and rejects qty mismatch
+    tb._passive_last_req[1] = (0x0000, 39)
+    assert tb._passive_accept_resp(1, [0] * 28) is False, "must reject qty mismatch"
+    assert 1 not in tb._passive_last_req, "must pop last_req after check"
     # FLOAT_STOP_MASK (0x1000) alone must not increment alarm_cnt in get_bank_summary
     fs_regs = list(regs)
     fs_regs[25], fs_regs[26], fs_regs[27], fs_regs[28] = 0, 0, 0x1000, 0
