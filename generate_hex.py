@@ -63,6 +63,9 @@ def _apply_bootloader_image_fixups(bin_file, hex_file):
     sp = int.from_bytes(data[0:4], "little")
     if (sp & 0x2FFE0000) != 0x20000000:
         raise RuntimeError("initial SP 0x%08X fails bootloader validation" % sp)
+    slot = bytes(data[G5RC_OFFSET : G5RC_OFFSET + 4])
+    if slot not in (b"\x00\x00\x00\x00", b"\xff\xff\xff\xff", G5RC_MAGIC):
+        raise RuntimeError("offset 0x%X already contains %s — refusing to overwrite code/data" % (G5RC_OFFSET, slot.hex()))
     data[G5RC_OFFSET : G5RC_OFFSET + 4] = G5RC_MAGIC
     with open(bin_file, "wb") as f:
         f.write(data)

@@ -477,7 +477,10 @@ static float bank_temp_min = BATTERY_TEMP_DEFAULT;
 static uint16_t bank_pack_v_delta_10mv = 0;
 static bool charge_cell_ov_inhibit = false;
 static bool charge_temp_inhibit = false;
-static bool charge_temp_derate = false;
+static bool charge_cold_derate = false;
+static bool charge_warm_derate = false;
+static bool charge_hot_derate = false;
+static uint8_t prev_charge_packs = 0;
 static bool discharge_cell_uv_inhibit = false;
 static bool discharge_temp_inhibit = false;
 static bool pack_imbalance_inhibit = false;
@@ -536,6 +539,13 @@ typedef struct {
   bool charge_ok;
   bool discharge_ok;
   bool in_standby;
+  bool sc_protect;
+  bool mos_ot_protect;
+  bool low_cap_warn;
+  bool asym_clamp;
+  uint8_t zero_curr_high_streak;
+  uint8_t py_p0, py_p1, py_a2, py_a3;
+  uint8_t dy_p0, dy_p1, dy_p2, dy_p3, dy_a4, dy_a5, dy_e6;
   uint16_t voltage_10mv;
   int16_t current_10ma;
   uint8_t soc;
@@ -548,6 +558,23 @@ typedef struct {
   uint16_t designed_cap_01ah;
 } PackTelemetry;
 static PackTelemetry pack_telem[16];
+
+static void pack_telem_clear(uint8_t idx) {
+  PackTelemetry *pt = &pack_telem[idx];
+  pt->online = false;
+  pt->protect_active = false;
+  pt->charge_ok = false;
+  pt->discharge_ok = false;
+  pt->in_standby = false;
+  pt->sc_protect = false;
+  pt->mos_ot_protect = false;
+  pt->low_cap_warn = false;
+  pt->asym_clamp = false;
+  pt->zero_curr_high_streak = 0;
+  pt->py_p0 = pt->py_p1 = pt->py_a2 = pt->py_a3 = 0;
+  pt->dy_p0 = pt->dy_p1 = pt->dy_p2 = pt->dy_p3 = 0;
+  pt->dy_a4 = pt->dy_a5 = pt->dy_e6 = 0;
+}
 
 static uint16_t charge_voltage_limit = CHARGE_VOLTAGE_LIMIT_STATIC;
 static uint16_t charge_current_limit = CHARGE_CURRENT_LIMIT_DEFAULT;
@@ -571,8 +598,12 @@ static uint32_t last_bg_probe_ms = 0;
 static uint8_t bg_probe_candidate = 0;
 static uint8_t lost_probe_cursor = 0;
 static bool bg_probe_in_flight = false;
+static bool bg_probe_is_lost = false;
+static bool bg_probe_prefer_lost = true;
+static uint8_t lost_probe_tries[16] = {0};
 static uint8_t current_addr_index = 0;
 static uint32_t last_wakeup_send_ms = 0; // Throttle BMS keepalive/wakeup FC06 frames
+static uint8_t wakeup_sent_idx = 0;
 
 // Non-blocking RS-485 BMS polling FSM state
 enum {
@@ -590,6 +621,7 @@ static uint32_t last_bms_finish = 0;
 static uint8_t search_addr_index = 0;
 static uint16_t search_found_mask = 0;
 static uint32_t last_search_retry_ms = 0;
+static uint8_t boot_search_passes = 0;
 
 static uint8_t dip_applied_code = 0xFF;
 static uint8_t dip_last_code = 0;
@@ -884,11 +916,11 @@ static bool pcs_bridge_step(uint32_t now) {
     }
     if (br_got && uart_rx_index >= PCS_NOISE_MIN_LEN &&
         (now - br_last_ms) >= PCS_GAP_MS) {
-      // Feed CAN/balance from the bridged exchange: in bridge mode the box
-      // sends no own polls, so this is the ONLY data source. Keeps
-      // last_bms_response_ms fresh -> fail-closed still trips when the
-      // inverter stops polling.
-      if (bms_parse_response(uart_rx_buffer[0]))
+      // Feed CAN/balance only from telemetry window reads (FC03 start=0x0000) matching the queried address.
+      bool is_tele_read = (inv_frame_n == 8U && inv_frame[1] == 0x03U &&
+                           inv_frame[2] == 0x00U && inv_frame[3] == 0x00U &&
+                           uart_rx_buffer[0] == inv_frame[0]);
+      if (is_tele_read && bms_parse_response(inv_frame[0]))
         last_bms_response_ms = millis();
       br_state = BR_FWD_RESP; // complete answer — relay it as-is
       return false;
@@ -929,7 +961,10 @@ static void pcs_mode_apply(uint8_t code) {
   pcs_bridge_mode = bridge;
   pcs_mirror_head = pcs_mirror_tail = 0;
   inv_rx_n = 0;
-  // Drop a half-built sweep from the other mode so dedupe/sums start clean.
+  // Drop a half-built sweep and reset fast_poll_mask so bridge never leaves zombie packs.
+  fast_poll_mask = 0;
+  bg_probe_in_flight = false;
+  bg_probe_is_lost = false;
   br_sweep_start_ms = 0;
   sweep_seen_mask = 0;
   if (agg_count != 0)
@@ -996,12 +1031,19 @@ static void bms_poll_step(uint32_t now) {
           }
         }
         last_bms_finish = now;
+        boot_search_passes = 0;
         bms_fsm_state = BMS_FSM_IDLE;
         break;
       } else {
-        // No packs answered yet (e.g. battery still turned off). Retry search after 2 s backoff.
+        // Retry 0x0069 search once; after 2 empty passes fall back to standard 0x0000 polling.
         if (now - last_search_retry_ms >= 2000) {
           last_search_retry_ms = now;
+          boot_search_passes++;
+          if (boot_search_passes >= 2U) {
+            current_addr_index = 0;
+            bms_fsm_state = BMS_FSM_IDLE;
+            break;
+          }
           search_addr_index = 0;
         }
         break;
@@ -1066,8 +1108,8 @@ static void bms_poll_step(uint32_t now) {
       break;
     }
 
-    // Safety timeout for search (150 ms)
-    if ((now - bms_fsm_query_ms) >= 150) {
+    // Safety timeout for started search frame (250 ms covers slow 51-byte Vision turnaround)
+    if ((now - bms_fsm_query_ms) >= 250) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
       search_addr_index++;
@@ -1100,6 +1142,7 @@ static void bms_poll_step(uint32_t now) {
           }
         }
         last_wakeup_send_ms = now;
+        wakeup_sent_idx = target_idx;
         bms_send_wakeup_query(target_idx);
         bms_fsm_query_ms = now;
         bms_fsm_last_byte_ms = now;
@@ -1123,11 +1166,15 @@ static void bms_poll_step(uint32_t now) {
       }
       bms_fsm_last_byte_ms = now;
     }
-    // Modbus FC06 echo is 8 bytes; 5-byte exception finishes cleanly once gap or CRC confirms
+    // Modbus FC06 echo is 8 bytes (validated addr+FC+CRC); 5-byte exception finishes cleanly once gap or CRC confirms
+    bool echo_done = (uart_rx_index >= 8U) &&
+                     (uart_rx_buffer[0] == (uint8_t)(wakeup_sent_idx + 1U)) &&
+                     (uart_rx_buffer[1] == 0x06U) &&
+                     (modbus_crc16(uart_rx_buffer, 8) == 0U);
     bool exc_done = (uart_rx_index == 5) && ((uart_rx_buffer[1] & 0x80U) != 0U) &&
                     (modbus_crc16(uart_rx_buffer, 5) == 0U ||
                      (now - bms_fsm_last_byte_ms) >= PCS_GAP_MS);
-    if (uart_rx_index >= 8 || exc_done || ((now - bms_fsm_query_ms) >= 120)) {
+    if (echo_done || exc_done || ((now - bms_fsm_query_ms) >= 250)) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
       last_bms_finish = now;
@@ -1156,9 +1203,11 @@ static void bms_poll_step(uint32_t now) {
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
       if (bms_parse_response(current_addr_index + 1)) {
         last_bms_response_ms = now;
+        lost_probe_tries[current_addr_index] = 0;
         if (fast_poll_enabled && bg_probe_in_flight) {
           fast_poll_mask |= (1 << current_addr_index);
           pack_ever_seen_mask |= (1 << current_addr_index);
+          lost_pack_mask &= ~(1U << current_addr_index);
         }
       }
       bms_advance_poll_address(now);
@@ -1174,9 +1223,11 @@ static void bms_poll_step(uint32_t now) {
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
       if (bms_parse_response(current_addr_index + 1)) {
         last_bms_response_ms = now;
+        lost_probe_tries[current_addr_index] = 0;
         if (fast_poll_enabled && bg_probe_in_flight) {
           fast_poll_mask |= (1 << current_addr_index);
           pack_ever_seen_mask |= (1 << current_addr_index);
+          lost_pack_mask &= ~(1U << current_addr_index);
         }
       } else if (bms_is_valid_exception(current_addr_index + 1)) {
         // Pack answered with valid CRC Modbus exception (e.g. 0x06 Busy):
@@ -1193,11 +1244,19 @@ static void bms_poll_step(uint32_t now) {
       break;
     }
 
-    // Empty address in bg_probe times out fast (80 ms); known pack gets full BMS_TIMEOUT_MS (600 ms)
-    uint32_t wait_timeout_ms = bg_probe_in_flight ? BMS_SEARCH_TIMEOUT_MS : BMS_TIMEOUT_MS;
+    // Retry timeout: lost packs get full BMS_TIMEOUT_MS (600 ms); unknown empty addrs get 120 ms
+    uint32_t wait_timeout_ms = (!bg_probe_in_flight || bg_probe_is_lost) ? BMS_TIMEOUT_MS : 120U;
     if (uart_rx_index == 0 && (now - bms_fsm_query_ms) >= wait_timeout_ms) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
+      if (bg_probe_in_flight && bg_probe_is_lost) {
+        if (lost_probe_tries[current_addr_index] < 255U)
+          lost_probe_tries[current_addr_index]++;
+        if (lost_probe_tries[current_addr_index] >= 15U) {
+          lost_pack_mask &= ~(1U << current_addr_index);
+          lost_probe_tries[current_addr_index] = 0;
+        }
+      }
       bms_advance_poll_address(now);
       last_bms_finish = now;
       bms_fsm_state = BMS_FSM_IDLE;
@@ -1208,6 +1267,14 @@ static void bms_poll_step(uint32_t now) {
     if ((now - bms_fsm_query_ms) >= 900) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
+      if (bg_probe_in_flight && bg_probe_is_lost) {
+        if (lost_probe_tries[current_addr_index] < 255U)
+          lost_probe_tries[current_addr_index]++;
+        if (lost_probe_tries[current_addr_index] >= 15U) {
+          lost_pack_mask &= ~(1U << current_addr_index);
+          lost_probe_tries[current_addr_index] = 0;
+        }
+      }
       bms_advance_poll_address(now);
       last_bms_finish = now;
       bms_fsm_state = BMS_FSM_IDLE;
@@ -1309,7 +1376,7 @@ static bool bms_parse_response(uint8_t expected_addr) {
   }
   if (data_bytes >= 70) {
     bool ambient_is_cold =
-        (t_amb >= -40 && t_amb <= 5) || (t_cell_max >= -40 && t_cell_max <= 5);
+        (t_amb >= -40 && t_amb <= 1) || (t_cell_max >= -40 && t_cell_max <= 1);
     for (uint8_t k = 0; k < 4; k++) {
       int8_t ts = (int8_t)uart_rx_buffer[69 + k];
       if (ts >= -40 && ts <= 120 && (ts != 0 || ambient_is_cold)) {
@@ -1339,6 +1406,11 @@ static bool bms_parse_response(uint8_t expected_addr) {
     reg_error = ((uint16_t)uart_rx_buffer[59] << 8) | uart_rx_buffer[60];
 
   uint8_t pack_idx = expected_addr - 1;
+  PackTelemetry *pt = &pack_telem[pack_idx];
+  uint8_t p_py_p0 = 0, p_py_p1 = 0, p_py_a2 = 0, p_py_a3 = 0;
+  uint8_t p_dy_p0 = 0, p_dy_p1 = 0, p_dy_p2 = 0, p_dy_p3 = 0;
+  uint8_t p_dy_a4 = 0, p_dy_a5 = 0, p_dy_e6 = 0;
+  bool p_sc = false, p_mos_ot = false, p_low_cap = false;
 
   // Latch per-pack hardware Cell OV until cell voltage relaxes below BMS release threshold (3.42V)
   // OR until discharge current starts flowing (raw_current < -200, i.e. < -2.0 A) with cell < 3.55V:
@@ -1355,170 +1427,177 @@ static bool bms_parse_response(uint8_t expected_addr) {
   }
 
   // Cross-validate with physical measurements to reject transient Boot Latch flags (Q17):
-  // Confirmation uses physical threshold CELL_PHYSICAL_OV_CONFIRM_MV (3600 mV), NOT profile_charge_stop_mv,
-  // so that activating the 90% software taper profile never generates false emergency cell OV alarms.
-  // In Pylontech/Deye protocol, Cell OV / Pack OV Protect are fatal trip conditions that shut down
-  // EPS/backup inverter output. Charge cutoff is cleanly and safely handled via CCL=0 and 0x35C flags (0x80=0).
-  // Therefore, cell/pack OV is reported in CAN alarm, and only promoted to fatal protect
-  // if confirmed emergency overvoltage (>= 3650 mV absolute limit) is breached across the bank.
   bool ov_alarm = ((reg_protect & 0x0002) && pack_max_cell_mv >= CELL_PHYSICAL_OV_CONFIRM_MV) ||
                   ((reg_warning & 0x0002) && pack_max_cell_mv >= CELL_PHYSICAL_OV_WARN_CONFIRM_MV);
   bool ov_protect = (pack_max_cell_mv >= 3650);
   bool mod_ov_protect = ((reg_protect & 0x0001) && raw_voltage >= 5500);
   if (ov_alarm) {
-    sweep_alarm_b2 |= (CAN_PROT_CELL_OV | CAN_PROT_PACK_OV);
-    sweep_dy_a4 |= (0x01U | 0x04U); // T5: Cell HV | Module HV
+    p_py_a2 |= (CAN_PROT_CELL_OV | CAN_PROT_PACK_OV);
+    p_dy_a4 |= (0x01U | 0x04U); // T5: Cell HV | Module HV
   }
   if (ov_protect) {
-    sweep_protect_b0 |= (CAN_PROT_CELL_OV | CAN_PROT_PACK_OV);
-    sweep_dy_p0 |= (0x01U | 0x04U); // T1: Cell OV | Module OV
+    p_py_p0 |= (CAN_PROT_CELL_OV | CAN_PROT_PACK_OV);
+    p_dy_p0 |= (0x01U | 0x04U); // T1: Cell OV | Module OV
   } else if (mod_ov_protect) {
-    sweep_protect_b0 |= CAN_PROT_PACK_OV;
-    sweep_dy_p0 |= 0x04U; // T1: Module OV
+    p_py_p0 |= CAN_PROT_PACK_OV;
+    p_dy_p0 |= 0x04U; // T1: Module OV
   }
 
   // Cell UV Protect (0x359): triggers proactively at <= 2750 mV (ahead of BMS 2500 mV)
-  // or if confirmed by BMS hardware alarm:
   if (pack_min_cell_mv <= CELL_DISCHARGE_STOP_MV ||
       ((reg_protect & 0x0008) && pack_min_cell_mv <= CELL_UV_WARN_MV)) {
-    sweep_protect_b0 |= CAN_PROT_CELL_UV;
-    sweep_dy_p0 |= 0x02U; // T1: Cell UV
+    p_py_p0 |= CAN_PROT_CELL_UV;
+    p_dy_p0 |= 0x02U; // T1: Cell UV
   }
   if ((reg_protect & 0x0004) && raw_voltage <= 4320) {
-    sweep_protect_b0 |= CAN_PROT_CELL_UV;
-    sweep_dy_p0 |= 0x08U; // T1: Module UV
+    p_py_p0 |= CAN_PROT_CELL_UV;
+    p_dy_p0 |= 0x08U; // T1: Module UV
   }
   if ((reg_protect & 0x0300) || pack_t_max >= TEMP_DISCHARGE_MAX_C)
-    sweep_protect_b0 |= CAN_PROT_OT;
+    p_py_p0 |= CAN_PROT_OT;
   if (reg_protect & 0x0100)
-    sweep_dy_p0 |= 0x40U; // T1: Charge OT
+    p_dy_p0 |= 0x40U; // T1: Charge OT
   if ((reg_protect & 0x0200) || pack_t_max >= TEMP_DISCHARGE_MAX_C)
-    sweep_dy_p1 |= 0x10U; // T2: Discharge OT
-  // System-level UT protection stops both charge and discharge in Deye; trigger only if battery
-  // is under the physical discharge limit (-20°C) or BMS asserts protection (software <+2C cold inhibit uses CCL=0 only):
+    p_dy_p1 |= 0x10U; // T2: Discharge OT
   if ((reg_protect & 0x0C00) || pack_t_min <= TEMP_DISCHARGE_MIN_C)
-    sweep_protect_b0 |= CAN_PROT_UT;
+    p_py_p0 |= CAN_PROT_UT;
   if (reg_protect & 0x0400)
-    sweep_dy_p0 |= 0x80U; // T1: Charge UT (BMS hardware)
+    p_dy_p0 |= 0x80U; // T1: Charge UT (BMS hardware)
   if ((reg_protect & 0x0800) || pack_t_min <= TEMP_DISCHARGE_MIN_C)
-    sweep_dy_p1 |= 0x20U; // T2: Discharge UT
+    p_dy_p1 |= 0x20U; // T2: Discharge UT
   if (reg_protect & 0x0020) {
-    sweep_protect_b0 |= CAN_PROT_DISCHARGE_OC;
-    sweep_dy_p0 |= 0x20U; // T1: Discharge OC
+    p_py_p0 |= CAN_PROT_DISCHARGE_OC;
+    p_dy_p0 |= 0x20U; // T1: Discharge OC
   }
 
   if (reg_protect & 0x0010) {
-    sweep_protect_b1 |= CAN_PROT_CHARGE_OC;
-    sweep_dy_p0 |= 0x10U; // T1: Charge OC
+    p_py_p1 |= CAN_PROT_CHARGE_OC;
+    p_dy_p0 |= 0x10U; // T1: Charge OC
   }
 
   // MOS Over-Temperature Protect (reg 27 bit 0x0080 or Temp PCB >= 85°C ahead of 90°C BMS warn)
   if ((reg_protect & 0x0080) || (pcb_temp_valid && t_pcb >= (int16_t)TEMP_PCB_PROTECT_C)) {
-    sweep_mos_ot_protect = true;
-    sweep_protect_b0 |= CAN_PROT_OT;
-    sweep_alarm_b2 |= CAN_PROT_OT;
-    sweep_dy_p1 |= 0x04U; // T2: MOS OT
-    sweep_dy_a5 |= 0x04U; // T6: MOS HT Alarm
+    p_mos_ot = true;
+    p_py_p0 |= CAN_PROT_OT;
+    p_py_a2 |= CAN_PROT_OT;
+    p_dy_p1 |= 0x04U; // T2: MOS OT
+    p_dy_a5 |= 0x04U; // T6: MOS HT Alarm
   } else if ((reg_warning & 0x0080) || (pcb_temp_valid && t_pcb >= (int16_t)TEMP_PCB_WARN_C)) {
-    sweep_alarm_b2 |= CAN_PROT_OT;
-    sweep_dy_a5 |= 0x04U; // T6: MOS HT Alarm
+    p_py_a2 |= CAN_PROT_OT;
+    p_dy_a5 |= 0x04U; // T6: MOS HT Alarm
   }
 
-  // Hardware fatal error (reg_protect & 0x6000 is Short Circuit 0x2000 | Reverse 0x4000, reg_error != 0).
-  // Note: reg_status bit 2 (0x0004) is merely a summary bit that BMS is in protect mode (e.g. charge cut off).
-  // We do NOT treat routine charge protect as fatal SYSTEM_ERROR so inverter EPS backup power is never dropped!
+  // Hardware fatal error: reg_protect 0x6000 (SC/Reverse) or sensor/AFE error bits in reg_error.
+  // Bit 0x0010 (Cell Unbalance) is reported in DY001 T2/T6 as a diff warning without killing whole-bank EPS.
+  bool fatal_reg_error = ((reg_error & (uint16_t)~0x0010U) != 0U);
   if (reg_protect & 0x6000) {
-    sweep_sc_protect = true;
-    sweep_protect_b1 |= CAN_PROT_SYSTEM_ERROR;
+    p_sc = true;
+    p_py_p1 |= CAN_PROT_SYSTEM_ERROR;
     if (reg_protect & 0x2000)
-      sweep_dy_p2 |= 0x08U; // T3: AFE-SCD Short Circuit
+      p_dy_p2 |= 0x08U; // T3: AFE-SCD Short Circuit
     if (reg_protect & 0x4000)
-      sweep_dy_e6 |= 0x08U; // T7: Charge Inversed / Reverse
+      p_dy_e6 |= 0x08U; // T7: Charge Inversed / Reverse
   }
   if (reg_error != 0) {
-    sweep_protect_b1 |= CAN_PROT_SYSTEM_ERROR;
+    if (fatal_reg_error)
+      p_py_p1 |= CAN_PROT_SYSTEM_ERROR;
     if (reg_error & 0x0001)
-      sweep_dy_p3 |= 0x01U; // T4: Cell voltage sampling fail
+      p_dy_p3 |= 0x01U; // T4: Cell voltage sampling fail
     if (reg_error & 0x0002)
-      sweep_dy_p3 |= 0x10U; // T4: Temperature sampling fail
+      p_dy_p3 |= 0x10U; // T4: Temperature sampling fail
     if ((reg_error & 0x0004) || (reg_error & ~0x0017U))
-      sweep_dy_p3 |= 0x08U; // T4: Current sensor / AFE comm fail
+      p_dy_p3 |= 0x08U; // T4: Current sensor / AFE comm fail
     if (reg_error & 0x0010) {
-      sweep_dy_p1 |= 0x01U; // T2: Cell Voltage Over Difference
-      sweep_dy_a5 |= 0x01U; // T6: Cell Voltage High Difference
+      p_dy_p1 |= 0x01U; // T2: Cell Voltage Over Difference
+      p_dy_a5 |= 0x01U; // T6: Cell Voltage High Difference
     }
   }
 
   // Mirror confirmed warnings into CAN alarms:
-  // Cell UV Warning (0x359): proactive warning <= 2900 mV (ahead of BMS 2800 mV)
   if (pack_min_cell_mv <= CELL_UV_WARN_MV ||
       ((reg_warning & 0x0008) && pack_min_cell_mv <= CELL_UV_WARN_MV)) {
-    sweep_alarm_b2 |= CAN_PROT_CELL_UV;
-    sweep_dy_a4 |= 0x02U; // T5: Cell LV
+    p_py_a2 |= CAN_PROT_CELL_UV;
+    p_dy_a4 |= 0x02U; // T5: Cell LV
   }
   if ((reg_warning & 0x0001) && raw_voltage >= 5400) {
-    sweep_alarm_b2 |= CAN_PROT_PACK_OV;
-    sweep_dy_a4 |= 0x04U; // T5: Module HV
+    p_py_a2 |= CAN_PROT_PACK_OV;
+    p_dy_a4 |= 0x04U; // T5: Module HV
   }
   if ((reg_warning & 0x0004) && raw_voltage <= 4400) {
-    sweep_alarm_b2 |= CAN_PROT_CELL_UV;
-    sweep_dy_a4 |= 0x08U; // T5: Module LV
+    p_py_a2 |= CAN_PROT_CELL_UV;
+    p_dy_a4 |= 0x08U; // T5: Module LV
   }
   if ((reg_warning & 0x0300) || pack_t_max >= TEMP_CHARGE_DERATE_C)
-    sweep_alarm_b2 |= CAN_PROT_OT;
+    p_py_a2 |= CAN_PROT_OT;
   if ((reg_warning & 0x0100) || pack_t_max >= TEMP_CHARGE_DERATE_C)
-    sweep_dy_a4 |= 0x40U; // T5: Charge HT
+    p_dy_a4 |= 0x40U; // T5: Charge HT
   if (reg_warning & 0x0200)
-    sweep_dy_a5 |= 0x20U; // T6: Discharge HT
+    p_dy_a5 |= 0x20U; // T6: Discharge HT
   if ((reg_warning & 0x0C00) || pack_t_min <= (TEMP_DISCHARGE_MIN_C + 5.0f))
-    sweep_alarm_b2 |= CAN_PROT_UT;
+    p_py_a2 |= CAN_PROT_UT;
   if (reg_warning & 0x0400)
-    sweep_dy_a4 |= 0x80U; // T5: Charge LT
+    p_dy_a4 |= 0x80U; // T5: Charge LT
   if ((reg_warning & 0x0800) || pack_t_min <= (TEMP_DISCHARGE_MIN_C + 5.0f))
-    sweep_dy_a5 |= 0x40U; // T6: Discharge LT
+    p_dy_a5 |= 0x40U; // T6: Discharge LT
   if (reg_warning & 0x0020) {
-    sweep_alarm_b2 |= CAN_PROT_DISCHARGE_OC;
-    sweep_dy_a4 |= 0x20U; // T5: Discharge HC
+    p_py_a2 |= CAN_PROT_DISCHARGE_OC;
+    p_dy_a4 |= 0x20U; // T5: Discharge HC
   }
   if (reg_warning & 0x0010) {
-    sweep_alarm_b3 |= CAN_PROT_CHARGE_OC;
-    sweep_dy_a4 |= 0x10U; // T5: Charge HC
+    p_py_a3 |= CAN_PROT_CHARGE_OC;
+    p_dy_a4 |= 0x10U; // T5: Charge HC
   }
 
   // Reg 26 bit 0x1000: Low Capacity Warning (<= 5% remaining capacity)
-  // Cross-validate against physical min cell voltage to ignore stuck BMS coulomb counters.
   if ((reg_warning & 0x1000) && pack_min_cell_mv <= CELL_LOW_CAP_WARN_CONFIRM_MV) {
-    sweep_low_capacity_warn = true;
+    p_low_cap = true;
   }
+
+  sweep_protect_b0 |= p_py_p0;
+  sweep_protect_b1 |= p_py_p1;
+  sweep_alarm_b2 |= p_py_a2;
+  sweep_alarm_b3 |= p_py_a3;
+  sweep_dy_p0 |= p_dy_p0;
+  sweep_dy_p1 |= p_dy_p1;
+  sweep_dy_p2 |= p_dy_p2;
+  sweep_dy_p3 |= p_dy_p3;
+  sweep_dy_a4 |= p_dy_a4;
+  sweep_dy_a5 |= p_dy_a5;
+  sweep_dy_e6 |= p_dy_e6;
+  if (p_mos_ot)
+    sweep_mos_ot_protect = true;
+  if (p_sc)
+    sweep_sc_protect = true;
+  if (p_low_cap)
+    sweep_low_capacity_warn = true;
 
   bool dup = (sweep_seen_mask & (1 << (expected_addr - 1))) != 0;
   sweep_seen_mask |= (1 << (expected_addr - 1));
 
   // Exclude pack from charge capability if active charge protection/faults latched:
-  // 0x0001 (Pack OV), 0x0002 (Cell OV), 0x0010 (Charge OC), 0x0080 (MOS OT), 0x0100 (Charge OT),
-  // 0x0400 (Charge UT), 0x1000 (Low cap / Standby latch: charge MOSFET open), 0x2000 (SC), 0x4000 (Reverse).
-  // During active balance session: 0x1000 (Standby latch) is ignored for capacity scaling to allow
-  // trickle balance currents and wakeup commands without zeroing out CCL.
-  // Also check per-pack cell max voltage >= 3600 mV or temp limits.
   bool pack_charge_ok = true;
-  // Hardware protective fault mask (0x6593): Pack OV (0x0001), Cell OV (0x0002), Charge OC (0x0010),
-  // MOS OT (0x0080), Charge OT (0x0100), Charge UT (0x0400), Short Circuit (0x2000), Reverse (0x4000).
   uint16_t charge_protect_mask = 0x6593;
   if (reg_protect & charge_protect_mask)
     pack_charge_ok = false;
-  // 0x1000 is Standby / Full Latch: treated as charge inhibit ONLY when cell is near full
-  // (>= 3520 mV in 54.0V mode, >= 3480 mV in 53.2V Victron mode, or >= 3380 mV in 51.0V Float mode).
-  // Must stay above LiFePO4 resting OCV plateau (~3.33 V) to avoid charge deadlock at 70-85% SOC.
   uint16_t standby_cell_thresh_mv =
       dip_is_float_profile(dip_applied_code)
           ? 3380
           : (dip_is_victron_profile(dip_applied_code) ? 3480 : 3520);
   bool is_bal = (dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0;
-  bool standby_zero_current = ((reg_status & 0x0001U) == 0U) &&
-                              (raw_current >= -50 && raw_current <= 50);
+  // Treat zero current without BMS 0x1000 Float stop as Standby only at the top cutoff
+  // sustained for 3 consecutive sweeps, so brief PV cloud dips never deadlock charging.
+  if (!is_bal && pack_max_cell_mv >= (profile_charge_stop_mv - 15U) &&
+      ((reg_status & 0x0001U) == 0U) && (raw_current >= -50 && raw_current <= 50)) {
+    if (pt->zero_curr_high_streak < 10U)
+      pt->zero_curr_high_streak++;
+  } else {
+    pt->zero_curr_high_streak = 0;
+  }
+  bool standby_zero_current = (pt->zero_curr_high_streak >= 3U);
   bool pack_standby =
-      !is_bal && pack_max_cell_mv >= standby_cell_thresh_mv &&
-      (((reg_protect & 0x1000U) && raw_current > -500) || standby_zero_current);
+      !is_bal &&
+      (((reg_protect & 0x1000U) && pack_max_cell_mv >= standby_cell_thresh_mv && raw_current > -500) ||
+       standby_zero_current);
   if (pack_standby)
     pack_charge_ok = false;
   if (pack_ov_protect_latched[pack_idx])
@@ -1528,12 +1607,10 @@ static bool bms_parse_response(uint8_t expected_addr) {
   if (pack_t_min < TEMP_CHARGE_MIN_C || pack_t_max >= TEMP_CHARGE_MAX_C ||
       (pcb_temp_valid && t_pcb >= 90))
     pack_charge_ok = false;
-  if (reg_error != 0)
+  if (fatal_reg_error)
     pack_charge_ok = false;
 
   // Exclude pack from discharge capability if active discharge protection/faults latched:
-  // 0x0004 (Pack UV), 0x0008 (Cell UV), 0x0020 (Discharge OC), 0x0080 (MOS OT), 0x0200 (Discharge OT),
-  // 0x0800 (Discharge UT), 0x2000 (Short Circuit), 0x4000 (Reverse).
   bool pack_discharge_ok = true;
   if (reg_protect & 0x6AAC)
     pack_discharge_ok = false;
@@ -1542,36 +1619,47 @@ static bool bms_parse_response(uint8_t expected_addr) {
   if (pack_t_min <= TEMP_DISCHARGE_MIN_C || pack_t_max >= TEMP_DISCHARGE_MAX_C ||
       (pcb_temp_valid && t_pcb >= 90))
     pack_discharge_ok = false;
-  if (reg_error != 0)
+  if (fatal_reg_error)
     pack_discharge_ok = false;
 
-  // Hardware fatal error or emergency pack protection (0x6FBC: adds discharge protections OC/OT/UT/UV
-  // alongside charge OC/OT/UT, MOS OT, Pack OV, SC, Reverse; routine 0x0002 Cell OV & 0x1000 Standby stay excluded).
+  // Hardware fatal error or emergency pack protection (0x6FBD includes 0x0001 Pack OV).
   bool pack_phys_emerg = (pack_max_cell_mv >= 3650U) ||
                          (pack_min_cell_mv != 0xFFFFU && pack_min_cell_mv <= CELL_DISCHARGE_STOP_MV);
-  bool pack_prot = ((reg_protect & 0x6FBCU) != 0U) || (reg_error != 0U) || pack_phys_emerg;
+  bool pack_prot = ((reg_protect & 0x6FBDU) != 0U) || fatal_reg_error || pack_phys_emerg || p_mos_ot;
   if (pack_prot) {
     sweep_any_pack_protect = true;
   }
-  // Detect pack charge protection/inhibition for bank asymmetry current clamping:
-  // If ANY pack in the bank has closed its charge FET due to OV (0x0001, 0x0002), OC (0x0010),
-  // MOS OT (0x0080), OT (0x0100), UT (0x0400) or error, remaining packs must not absorb full bank current.
-  if (!pack_charge_ok || (reg_protect & 0x0593) || (reg_error != 0) || pack_ov_protect_latched[pack_idx]) {
+  bool p_asym = (!pack_charge_ok || (reg_protect & 0x0593U) || fatal_reg_error || pack_ov_protect_latched[pack_idx]);
+  if (p_asym) {
     sweep_charge_asymmetry_clamp = true;
   }
 
-  // Feed the sums once per address per sweep: in bridge mode the inverter may
-  // repeat an address and would bias the averages toward it. Cells/temps and
-  // the |= latches above stay idempotent, so only the sums are gated.
+  // Per-pack SOC check before aggregation so one stuck 100% pack is replaced by its own OCV SOC.
+  float pack_v_f = raw_voltage / 100.0f;
+  float pack_i_can = (BMS_CURRENT_CHARGE_IS_POSITIVE ? -raw_current : raw_current) / 100.0f;
+  float stuck_v_thresh = (float)profile_charge_voltage_limit * 0.1f - 1.0f;
+  bool pack_soc_invalid = (raw_soc > 100U) ||
+                          (raw_soc >= 99U && pack_v_f < stuck_v_thresh) ||
+                          (raw_soc == 0U && pack_min_cell_mv != 0xFFFFU && pack_min_cell_mv > 3000U);
+  uint8_t clean_pack_soc;
+  if (pack_soc_invalid && pack_min_cell_mv != 0xFFFFU && raw_voltage > 0U) {
+    uint16_t p_avg_mv = (uint16_t)round_to_i16((pack_v_f * 1000.0f) / 15.0f);
+    if (p_avg_mv == 0U)
+      p_avg_mv = pack_min_cell_mv;
+    clean_pack_soc = calc_adaptive_soc(
+        p_avg_mv, pack_min_cell_mv, pack_max_cell_mv, pack_i_can, pack_v_f,
+        (float)profile_charge_voltage_limit * 0.1f, profile_charge_stop_mv);
+  } else {
+    clean_pack_soc = (raw_soc <= 100U) ? (uint8_t)raw_soc : bms_soc;
+  }
+
   uint8_t soh_val = ((raw_soh & 0xFFU) <= 100U) ? (uint8_t)(raw_soh & 0xFFU) : BATTERY_SOH_DEFAULT;
   if (!dup) {
-    agg_voltage_sum += raw_voltage / 100.0f;
+    agg_voltage_sum += pack_v_f;
     agg_current_sum += raw_current / 100.0f;
     agg_soh_sum += soh_val;
-    if (raw_soc <= 100) {
-      agg_soc_sum += raw_soc;
-      agg_soc_count++;
-    }
+    agg_soc_sum += clean_pack_soc;
+    agg_soc_count++;
     agg_count++;
     if (pack_charge_ok)
       agg_charge_capable_count++;
@@ -1579,23 +1667,39 @@ static bool bms_parse_response(uint8_t expected_addr) {
       agg_discharge_capable_count++;
   }
 
-  PackTelemetry *pt = &pack_telem[pack_idx];
   pt->online = true;
   pt->protect_active = pack_prot;
   pt->charge_ok = pack_charge_ok;
   pt->discharge_ok = pack_discharge_ok;
   pt->in_standby = pack_standby;
+  pt->sc_protect = p_sc;
+  pt->mos_ot_protect = p_mos_ot;
+  pt->low_cap_warn = p_low_cap;
+  pt->asym_clamp = p_asym;
+  pt->py_p0 = p_py_p0;
+  pt->py_p1 = p_py_p1;
+  pt->py_a2 = p_py_a2;
+  pt->py_a3 = p_py_a3;
+  pt->dy_p0 = p_dy_p0;
+  pt->dy_p1 = p_dy_p1;
+  pt->dy_p2 = p_dy_p2;
+  pt->dy_p3 = p_dy_p3;
+  pt->dy_a4 = p_dy_a4;
+  pt->dy_a5 = p_dy_a5;
+  pt->dy_e6 = p_dy_e6;
   pt->voltage_10mv = raw_voltage;
   pt->current_10ma = raw_current;
-  pt->soc = (raw_soc <= 100U) ? (uint8_t)raw_soc : bms_soc;
+  pt->soc = clean_pack_soc;
   pt->soh = soh_val;
   pt->cell_max_mv = pack_max_cell_mv;
   pt->cell_min_mv = (pack_min_cell_mv != 0xFFFFU) ? pack_min_cell_mv : 0U;
   pt->temp_max_01c = round_to_i16(pack_t_max * 10.0f);
   pt->temp_min_01c = round_to_i16(pack_t_min * 10.0f);
   if (data_bytes >= 64U) {
-    // Reg 29..30 (bytes 61..64): 32-bit cycle count, hi-first
-    pt->cycles = (uint16_t)(((uint16_t)uart_rx_buffer[63] << 8) | uart_rx_buffer[64]);
+    // Reg 29..30 (bytes 61..64): 32-bit cycle count, hi-first (saturate to 0xFFFF)
+    uint16_t cyc_hi = ((uint16_t)uart_rx_buffer[61] << 8) | uart_rx_buffer[62];
+    uint16_t cyc_lo = ((uint16_t)uart_rx_buffer[63] << 8) | uart_rx_buffer[64];
+    pt->cycles = (cyc_hi != 0U) ? 0xFFFFU : cyc_lo;
   }
   if (data_bytes >= 76U) {
     uint16_t dcap = ((uint16_t)uart_rx_buffer[77] << 8) | uart_rx_buffer[78];
@@ -1623,13 +1727,21 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
       }
     }
 
-    // Multi-step BYD-style thermal derating status flag:
-    // Active when coldest cell < 10°C or hottest cell >= 42°C.
-    if (agg_temp_min < TEMP_CHARGE_COLD_DERATE_C || agg_temp_max >= TEMP_CHARGE_DERATE_C) {
-      charge_temp_derate = true;
-    } else if (charge_temp_derate && agg_temp_min >= TEMP_CHARGE_COLD_DERATE_REENABLE_C && agg_temp_max <= TEMP_CHARGE_DERATE_REENABLE_C) {
-      charge_temp_derate = false;
-    }
+    // Multi-step BYD-style thermal derating hysteresis flags:
+    if (agg_temp_min < TEMP_CHARGE_COLD_DERATE_C)
+      charge_cold_derate = true;
+    else if (charge_cold_derate && agg_temp_min >= TEMP_CHARGE_COLD_DERATE_REENABLE_C)
+      charge_cold_derate = false;
+
+    if (agg_temp_max >= TEMP_CHARGE_HOT_DERATE_C)
+      charge_hot_derate = true;
+    else if (charge_hot_derate && agg_temp_max <= 48.0f)
+      charge_hot_derate = false;
+
+    if (agg_temp_max >= TEMP_CHARGE_DERATE_C)
+      charge_warm_derate = true;
+    else if (charge_warm_derate && agg_temp_max <= TEMP_CHARGE_DERATE_REENABLE_C)
+      charge_warm_derate = false;
   }
 
   // Cell voltage cut-off:
@@ -1687,19 +1799,21 @@ static uint16_t calculate_charge_limit(uint8_t pack_count) {
     max_current_x10 /= 2;
   }
 
-  // Multi-step BYD-style thermal derating (always enforced, even during balance sessions):
-  if (agg_temp_min < TEMP_CHARGE_COLD_DERATE_C) {
+  // Multi-step BYD-style thermal derating (cold & hot evaluated independently so cold never hides hot cap):
+  if (charge_cold_derate) {
     // Zone +2°C .. < +10°C: 20% gentle warm-up current limit
-    max_current_x10 = (max_current_x10 * 2) / 10;
-  } else if (agg_temp_max >= TEMP_CHARGE_HOT_DERATE_C) {
-    // Zone +50°C .. < +55°C: 10% critical trickle derating, capped to safe ceiling
-    max_current_x10 /= 10;
+    max_current_x10 = (max_current_x10 * 2U) / 10U;
+  }
+  if (charge_hot_derate) {
+    // Zone +50°C .. < +55°C: 10% critical trickle derating, capped to safe 5.0 A ceiling
+    if (!charge_cold_derate)
+      max_current_x10 /= 10U;
     if (max_current_x10 > BANK_PROTECT_ASYMMETRY_CCL_X10) {
       max_current_x10 = BANK_PROTECT_ASYMMETRY_CCL_X10;
     }
-  } else if (agg_temp_max >= TEMP_CHARGE_DERATE_C) {
+  } else if (charge_warm_derate) {
     // Zone +42°C .. +50°C: 50% warm derating
-    max_current_x10 /= 2;
+    max_current_x10 /= 2U;
   }
 
   // MOS Over-Temperature clamp: if heatsink >= 85°C (or BMS r27&0x80), clamp CCL to safe 5.0A ceiling
@@ -1930,6 +2044,10 @@ static void agg_reset(void) {
   sweep_mos_ot_protect = false;
   sweep_sc_protect = false;
   sweep_low_capacity_warn = false;
+  sweep_protect_b0 = sweep_protect_b1 = 0;
+  sweep_alarm_b2 = sweep_alarm_b3 = 0;
+  sweep_dy_p0 = sweep_dy_p1 = sweep_dy_p2 = sweep_dy_p3 = 0;
+  sweep_dy_a4 = sweep_dy_a5 = sweep_dy_e6 = 0;
 }
 
 static void bms_aggregate_data(void) {
@@ -1941,23 +2059,24 @@ static void bms_aggregate_data(void) {
     if (sweep_seen_mask & (1 << i)) {
       pack_ever_seen_mask |= (1 << i);
       lost_pack_mask &= ~(1U << i);
+      lost_probe_tries[i] = 0;
       pack_miss_count[i] = 0;
       active_pack_count++;
     } else if (expected_mask & (1 << i)) {
       if (pack_miss_count[i] < 255)
         pack_miss_count[i]++;
       if (pack_miss_count[i] <= 6) {
-        active_pack_count++;
+        if (pack_telem[i].online)
+          active_pack_count++;
       } else {
-        pack_telem[i].online = false;
-        pack_telem[i].charge_ok = false;
-        pack_telem[i].discharge_ok = false;
-        pack_telem[i].in_standby = false;
+        pack_telem_clear(i);
+        pack_ov_protect_latched[i] = false;
         if (fast_poll_enabled && sweep_seen_mask != 0) {
           // Pack switched off while others remain online: prune from fast loop and prioritize in BG probe.
           fast_poll_mask &= ~(1U << i);
           pack_ever_seen_mask &= ~(1U << i);
           lost_pack_mask |= (1U << i);
+          lost_probe_tries[i] = 0;
         }
       }
     }
@@ -1968,8 +2087,8 @@ static void bms_aggregate_data(void) {
   if (agg_count == 0)
     return;
 
-  // Fold latched telemetry of online packs that missed a single sweep (within 6-miss window)
-  // so 0x356 total current and cell/temp extremes stay consistent with bms_pack_count and 0x150+i.
+  // Fold latched telemetry AND latched faults of online packs that missed a single sweep (within 6-miss window)
+  // so 0x356 total current, cell/temp extremes, and 0x359/DCL/CCL protections never drop out.
   for (uint8_t i = 0; i < 16U; i++) {
     if (pack_telem[i].online && !(seen_this_sweep & (1U << i))) {
       const PackTelemetry *pt = &pack_telem[i];
@@ -1996,6 +2115,22 @@ static void bms_aggregate_data(void) {
         agg_temp_max = pt_tmax;
       if (pt_tmin < agg_temp_min)
         agg_temp_min = pt_tmin;
+      sweep_any_pack_protect |= pt->protect_active;
+      sweep_sc_protect |= pt->sc_protect;
+      sweep_mos_ot_protect |= pt->mos_ot_protect;
+      sweep_low_capacity_warn |= pt->low_cap_warn;
+      sweep_charge_asymmetry_clamp |= pt->asym_clamp;
+      sweep_protect_b0 |= pt->py_p0;
+      sweep_protect_b1 |= pt->py_p1;
+      sweep_alarm_b2 |= pt->py_a2;
+      sweep_alarm_b3 |= pt->py_a3;
+      sweep_dy_p0 |= pt->dy_p0;
+      sweep_dy_p1 |= pt->dy_p1;
+      sweep_dy_p2 |= pt->dy_p2;
+      sweep_dy_p3 |= pt->dy_p3;
+      sweep_dy_a4 |= pt->dy_a4;
+      sweep_dy_a5 |= pt->dy_a5;
+      sweep_dy_e6 |= pt->dy_e6;
       agg_count++;
     }
   }
@@ -2015,17 +2150,15 @@ static void bms_aggregate_data(void) {
         avg_cell_mv, agg_min_cell_mv, agg_max_cell_mv, bms_current, bms_voltage,
         (float)profile_charge_voltage_limit * 0.1f, profile_charge_stop_mv);
 
-    // Перевірка стану кулонометра BMS (рег 24):
-    // Поріг залежить від активного профілю (CVL - 1.0 В: 53.0 В / 52.2 В / 50.0 В).
+    // Per-pack sanitized SOC average; enforce under-voltage safety ceiling on top of coulomb reading.
     uint8_t bms_raw_soc = (agg_soc_count > 0)
                               ? (uint8_t)(agg_soc_sum / agg_soc_count)
                               : 0xFF;
-    float stuck_v_thresh = (float)profile_charge_voltage_limit * 0.1f - 1.0f;
-    bool bms_coulomb_stuck = (bms_raw_soc >= 99 && bms_voltage < stuck_v_thresh);
-
-    uint8_t soc_target = adaptive_soc;
-    if (bms_raw_soc <= 100 && !bms_coulomb_stuck && bms_raw_soc > 0) {
-      soc_target = bms_raw_soc;
+    uint8_t soc_target = (bms_raw_soc <= 100U) ? bms_raw_soc : adaptive_soc;
+    if (agg_min_cell_mv <= CELL_DISCHARGE_STOP_MV) {
+      soc_target = 0;
+    } else if (agg_min_cell_mv <= CELL_UV_WARN_MV && soc_target > 10U) {
+      soc_target = 10U;
     }
 
     if (!soc_ema_valid) {
@@ -2052,7 +2185,10 @@ static void bms_aggregate_data(void) {
     bms_soc = (uint8_t)((soc_ema_x8 + 4) / 8);
   }
   bms_soh = (uint8_t)(agg_soh_sum / agg_count);
-  bms_temp = agg_temp_max / BMS_TEMP_RAW_DIV;
+  // Report freezing min temp on 0x356 whenever cold-charge inhibit is active so Deye displays actual freeze reason.
+  bms_temp = (agg_temp_min < TEMP_CHARGE_MIN_C)
+                 ? (agg_temp_min / BMS_TEMP_RAW_DIV)
+                 : (agg_temp_max / BMS_TEMP_RAW_DIV);
   bank_temp_max = agg_temp_max / BMS_TEMP_RAW_DIV;
   bank_temp_min = agg_temp_min / BMS_TEMP_RAW_DIV;
 
@@ -2235,13 +2371,13 @@ static void bms_aggregate_data(void) {
       }
     } else {
       uint32_t elapsed = swing_now - bal_swing_phase_start_ms;
-      if (elapsed >= 8000UL &&
+      // Never exit discharge into charge while cell is still at/above swing_stop_mv or OV inhibit is active.
+      if (elapsed >= 8000UL && agg_max_cell_mv < swing_stop_mv && !charge_cell_ov_inhibit &&
           (bms_is_discharging(1.5f) ||
            (agg_max_cell_mv > 0 && agg_max_cell_mv <= swing_reenable_mv) ||
            elapsed >= 25000UL)) {
         bal_swing_discharge_phase = false;
         bal_swing_phase_start_ms = swing_now;
-        charge_cell_ov_inhibit = false;
         bank_all_packs_standby = false;
         target_ccl = calculate_charge_limit(charge_packs);
       }
@@ -2262,14 +2398,20 @@ static void bms_aggregate_data(void) {
   }
 
   // Slew Rate Limiter for charge_current_limit:
-  // Immediate 0 A shutoff for safety trips (Zero Latency Hardware Safety):
-  // Immediate 0 A shutoff for safety trips & confirmed full-pack Standby:
-  if (target_ccl == 0 && (charge_packs == 0 || charge_cell_ov_inhibit ||
-                          charge_temp_inhibit || pack_imbalance_inhibit ||
-                          can_protect_b1 || bank_all_packs_standby)) {
-    charge_current_limit = 0;
+  // Immediate protective clamping whenever any safety ceiling drops target_ccl,
+  // while keeping smooth ramp-down (-5 A/sweep) for benign config shifts and soft-start/ramp-up (+2.5 A/sweep).
+  bool protective_cut = (charge_packs < prev_charge_packs) ||
+                        bank_charge_asymmetry_clamp || bank_mos_ot_protect ||
+                        charge_hot_derate ||
+                        (agg_max_cell_mv >= BAL_PRE_TAPER_CELL_MV);
+  if (charge_current_limit > target_ccl &&
+      ((target_ccl == 0 && (charge_packs == 0 || charge_cell_ov_inhibit ||
+                            charge_temp_inhibit || pack_imbalance_inhibit ||
+                            can_protect_b1 || bank_all_packs_standby)) ||
+       protective_cut)) {
+    charge_current_limit = target_ccl;
   } else {
-    // Slew rate limiter: smooth CCL transitions to protect inverter inductors and DC capacitors
+    // Slew rate limiter: smooth transitions for benign changes & soft-start
     if (charge_current_limit == 0) {
       // Soft-start: initiate with small step (up to 5.0 A) to avoid inrush
       charge_current_limit = (target_ccl < 50) ? target_ccl : 50;
@@ -2289,6 +2431,7 @@ static void bms_aggregate_data(void) {
       }
     }
   }
+  prev_charge_packs = charge_packs;
 
   // Set data valid now that fresh aggregated values are computed
   bms_data_valid = true;
@@ -2431,6 +2574,18 @@ static void put_u16le(uint8_t *data, uint16_t value) {
   data[1] = (uint8_t)((value >> 8) & 0xFF);
 }
 
+static bool pack_effective_charge_ok(const PackTelemetry *pt) {
+  return pt->charge_ok && !charge_temp_inhibit && !charge_cell_ov_inhibit &&
+         !pack_imbalance_inhibit && !bank_all_packs_standby && !bank_sc_protect &&
+         !(can_protect_b1 & (CAN_PROT_CHARGE_OC | CAN_PROT_SYSTEM_ERROR));
+}
+
+static bool pack_effective_discharge_ok(const PackTelemetry *pt) {
+  return pt->discharge_ok && !discharge_cell_uv_inhibit && !discharge_temp_inhibit &&
+         !pack_imbalance_inhibit && !bank_sc_protect &&
+         !(can_protect_b1 & CAN_PROT_SYSTEM_ERROR);
+}
+
 #if CAN_PROTOCOL_DEYE_V33
 static bool send_deye_pack_identity(uint8_t idx) {
   uint8_t data[8];
@@ -2460,7 +2615,6 @@ static void send_deye_per_pack_frames(void) {
 
   uint8_t data[8];
   uint8_t online_count = 0;
-  float stuck_v_thresh = (float)profile_charge_voltage_limit * 0.1f - 1.0f;
 
   for (uint8_t i = 0; i < 16U; i++) {
     if (!pack_telem[i].online)
@@ -2468,12 +2622,13 @@ static void send_deye_per_pack_frames(void) {
     online_count++;
     const PackTelemetry *pt = &pack_telem[i];
 
-    // 0x110+i: Pack relay/status flag (byte 7: 0x01=online | 0x10=CHG_OK | 0x20=DSG_OK; 0x00=protect)
+    // 0x110+i: Pack relay/status flag synced with bank inhibits (byte 7: 0x01=online | 0x10=CHG_OK | 0x20=DSG_OK; 0x00=protect)
     memset(data, 0, 8);
+    bool eff_chg = pack_effective_charge_ok(pt);
+    bool eff_dsg = pack_effective_discharge_ok(pt);
     data[7] = pt->protect_active
                   ? 0x00U
-                  : (uint8_t)(0x01U | (pt->charge_ok ? 0x10U : 0U) |
-                              (pt->discharge_ok ? 0x20U : 0U));
+                  : (uint8_t)(0x01U | (eff_chg ? 0x10U : 0U) | (eff_dsg ? 0x20U : 0U));
     if (!send_can_std((uint32_t)(CAN_ID_DEYE_PACK_STATUS_BASE + i), data, 8))
       return;
 
@@ -2483,9 +2638,7 @@ static void send_deye_per_pack_frames(void) {
                                                         : ((pt->current_10ma - 5) / 10));
     if (BMS_CURRENT_CHARGE_IS_POSITIVE)
       cur_01a = (int16_t)(-cur_01a);
-    float pack_v = pt->voltage_10mv / 100.0f;
-    bool pack_stuck = (pt->soc >= 99U && pack_v < stuck_v_thresh);
-    uint8_t pack_soc = pack_stuck ? bms_soc : pt->soc;
+    uint8_t pack_soc = pt->soc;
     put_u16le(&data[0], v_01v);
     put_u16le(&data[2], (uint16_t)cur_01a);
     put_u16le(&data[4], (uint16_t)pack_soc * 10U);
@@ -2552,17 +2705,6 @@ static void send_all_frames(void) {
   float tx_t_min = bank_temp_min;
 
   uint8_t tx_soc = bms_soc;
-  if (tx_dcl == 0 || bank_sc_protect) {
-    tx_soc = 0;
-  } else if (charge_temp_inhibit) {
-    if (!bms_is_discharging(1.0f))
-      tx_soc = 100;
-  } else if (charge_cell_ov_inhibit || (bms_soc >= 99 && tx_ccl == 0)) {
-    tx_soc = 100;
-  } else if (bank_low_capacity_warn && tx_soc > 5) {
-    tx_soc = 5;
-  }
-
   uint8_t tx_req_flags = 0x00U;
   if (bms_data_valid && !pack_imbalance_inhibit) {
     if (!charge_cell_ov_inhibit && !charge_temp_inhibit && !bank_all_packs_standby && tx_ccl > 0U) {
@@ -2676,7 +2818,12 @@ static void send_all_frames(void) {
     break;
   }
 
-  // Enforce real battery safety limits over any test case
+  // Apply simulated DCL=0 -> SOC=0 for test cases (except cold / force-charge cases 4, 5, 13)
+  if (alarm_test_code != 4U && alarm_test_code != 5U && alarm_test_code != 13U && tx_dcl == 0U) {
+    tx_soc = 0;
+  }
+
+  // Enforce real battery safety limits and failsafe SOC priority OVER any test case
   if (charge_temp_inhibit || charge_cell_ov_inhibit || bank_sc_protect) {
     tx_ccl = 0;
     tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
@@ -2685,24 +2832,33 @@ static void send_all_frames(void) {
     tx_dcl = 0;
     tx_req_flags &= (uint8_t)~0x40U;
   }
+  if (bank_sc_protect) {
+    tx_soc = 0;
+  } else if (charge_temp_inhibit && !bms_is_discharging(1.0f)) {
+    tx_soc = 100;
+  } else if (discharge_cell_uv_inhibit || discharge_temp_inhibit) {
+    tx_soc = 0;
+  } else if (charge_cell_ov_inhibit) {
+    tx_soc = 100;
+  }
 
   uint8_t data[8] = {0};
   put_u16le(&data[0], tx_cvl);
   put_u16le(&data[2], tx_ccl);
   put_u16le(&data[4], tx_dcl);
   put_u16le(&data[6], DISCHARGE_VOLTAGE_LIMIT_X10);
-  can_ok = send_can_std(CAN_ID_LIMITS, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_LIMITS, data, 8);
 
   memset(data, 0, 8);
   put_u16le(&data[0], tx_soc);
   put_u16le(&data[2], bms_soh);
-  can_ok = send_can_std(CAN_ID_SOC, data, use_deye_v33 ? 8 : 4) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_SOC, data, use_deye_v33 ? 8 : 4);
 
   memset(data, 0, 8);
   put_u16le(&data[0], (uint16_t)round_to_i16(bms_voltage * 100.0f));
   put_u16le(&data[2], (uint16_t)round_to_i16(bms_current * 10.0f));
   put_u16le(&data[4], (uint16_t)round_to_i16(tx_temp * 10.0f));
-  can_ok = send_can_std(CAN_ID_STATUS, data, use_deye_v33 ? 8 : 6) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_STATUS, data, use_deye_v33 ? 8 : 6);
 
   memset(data, 0, 8);
   if (use_deye_v33) {
@@ -2724,11 +2880,11 @@ static void send_all_frames(void) {
     data[6] = 'N';
     data[7] = 0;
   }
-  can_ok = send_can_std(CAN_ID_PROTECT, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_PROTECT, data, 8);
 
   memset(data, 0, 8);
   data[0] = tx_req_flags;
-  can_ok = send_can_std(CAN_ID_FLAGS, data, use_deye_v33 ? 8 : 2) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_FLAGS, data, use_deye_v33 ? 8 : 2);
 
   if (use_deye_v33) {
     memset(data, 0, 8);
@@ -2753,7 +2909,7 @@ static void send_all_frames(void) {
     if (total_cap_01ah > 0xFFFFU)
       total_cap_01ah = 0xFFFFU;
     put_u16le(&data[6], (uint16_t)total_cap_01ah);
-    can_ok = send_can_std(CAN_ID_BRAND, data, 8) && can_ok;
+    can_ok = can_ok && send_can_std(CAN_ID_BRAND, data, 8);
 
     memset(data, 0, 8);
     uint16_t cell_max = (bms_data_valid && bank_max_cell_mv != 0) ? bank_max_cell_mv : 0;
@@ -2762,44 +2918,44 @@ static void send_all_frames(void) {
     put_u16le(&data[2], cell_min);
     put_u16le(&data[4], (uint16_t)round_to_i16(tx_t_max * 10.0f));
     put_u16le(&data[6], (uint16_t)round_to_i16(tx_t_min * 10.0f));
-    can_ok = send_can_std(CAN_ID_CELL_EXTREMES, data, 8) && can_ok;
+    can_ok = can_ok && send_can_std(CAN_ID_CELL_EXTREMES, data, 8);
 
     static const uint8_t deye_cfg[8] = {0x20, 0x08, 0x21, 0x02, 0x00, 0x00, 0x00, 0x00};
-    can_ok = send_can_std(CAN_ID_DEYE_CFG, deye_cfg, 8) && can_ok;
+    can_ok = can_ok && send_can_std(CAN_ID_DEYE_CFG, deye_cfg, 8);
 
     memset(data, 0, 8);
     uint8_t norm_cnt = 0, no_chg_cnt = 0, no_dsg_cnt = 0;
-    if (bms_data_valid) {
-      for (uint8_t i = 0; i < 16U; i++) {
-        if (pack_telem[i].online) {
-          if (!pack_telem[i].protect_active)
-            norm_cnt++;
-          if (!pack_telem[i].charge_ok)
-            no_chg_cnt++;
-          if (!pack_telem[i].discharge_ok)
-            no_dsg_cnt++;
-        }
-      }
-    } else {
-      norm_cnt = bms_pack_count;
-    }
     uint8_t lost_cnt = 0;
     uint16_t pend_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
     for (uint8_t i = 0; i < 16U; i++) {
       if (pend_lost & (1U << i))
         lost_cnt++;
     }
+    if (bms_data_valid) {
+      for (uint8_t i = 0; i < 16U; i++) {
+        if (pack_telem[i].online) {
+          if (!pack_telem[i].protect_active)
+            norm_cnt++;
+          if (!pack_effective_charge_ok(&pack_telem[i]))
+            no_chg_cnt++;
+          if (!pack_effective_discharge_ok(&pack_telem[i]))
+            no_dsg_cnt++;
+        }
+      }
+    } else {
+      lost_cnt = bms_pack_count;
+    }
     data[0] = norm_cnt;
     data[1] = no_chg_cnt;
     data[2] = no_dsg_cnt;
     data[3] = lost_cnt;
     data[4] = bms_pack_count;
-    can_ok = send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8) && can_ok;
+    can_ok = can_ok && send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8);
 
     memset(data, 0, 8);
     put_u16le(&data[0], tx_ccl);
     put_u16le(&data[2], tx_dcl);
-    can_ok = send_can_std(CAN_ID_GRID_LIMITS, data, 8) && can_ok;
+    can_ok = can_ok && send_can_std(CAN_ID_GRID_LIMITS, data, 8);
 
     watchdog_feed();
     if (bms_data_valid && can_ok) {
@@ -2821,44 +2977,42 @@ static void send_all_frames(void) {
   put_u16le(&data[2], charge_current_limit);
   put_u16le(&data[4], discharge_current_limit);
   put_u16le(&data[6], DISCHARGE_VOLTAGE_LIMIT_X10);
-  can_ok = send_can_std(CAN_ID_LIMITS, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_LIMITS, data, 8);
 
   memset(data, 0, 8);
-  // Deye off-grid workaround (Battery-Emulator BYD-CAN.cpp): оф-грід Deye
-  // ігнорує CCL/DCL і розряджає до SOC=0. Дзеркалити ліміти в SOC:
-  // DCL=0 (розряд заборонено / порожній) → SOC=0;
-  // Повний заряд (charge_cell_ov_inhibit або bms_soc >= 99 при CCL=0) → SOC=100.
-  // Заборона заряду холодом (< +2°C) форсує 100%, гарантуючи відсікання заряду в Deye off-grid.
+  // Strict safety priority for 0x355 CAN SOC:
+  // 1) Short circuit -> 0%
+  // 2) Cold freeze (< +2 C) in charge/idle -> 100% (beats DCL=0 so off-grid Deye never charges frozen cells)
+  // 3) Discharge blocked (DCL=0) -> 0%
+  // 4) Emergency OV / cell OV inhibit -> 100% (beats DIP5 98% clamp)
+  // 5) Low capacity warn (<= 5%) -> 5% (beats DIP5)
+  // 6) DIP5 balancing -> <= 98%
   uint8_t can_soc = bms_soc;
-  if (discharge_current_limit == 0 || bank_sc_protect) {
+  if (bank_sc_protect) {
     can_soc = 0;
-  } else if (charge_temp_inhibit) {
-    // Failsafe: Deye off-grid ignores CCL=0. Force SOC=100 during charge or idle (bms_current < +1.0 A)
-    // so Deye stops charging cold battery (< +2°C) even during balancing/DIP5.
-    // During active discharge (bms_current >= +1.0 A), report real OCV-SOC for runtime prediction.
-    if (!bms_is_discharging(1.0f)) {
-      can_soc = 100;
-    }
-  } else if ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) {
-    // During DIP5 manual balancing: protect inverter from jumping to Standby on SOC=100.
-    // Retain cell-based OCV calculation, capped at 98% until DIP5 is turned OFF.
-    if (can_soc > 98)
-      can_soc = 98;
-  } else if (charge_cell_ov_inhibit || (bms_soc >= 99 && charge_current_limit == 0)) {
+  } else if (charge_temp_inhibit && !bms_is_discharging(1.0f)) {
+    can_soc = 100;
+  } else if (discharge_current_limit == 0) {
+    can_soc = 0;
+  } else if (charge_cell_ov_inhibit) {
     can_soc = 100;
   } else if (bank_low_capacity_warn && can_soc > 5) {
-    // Low capacity warning (<= 5%): clamp CAN SOC to 5% to trigger inverter low battery alarm / grid recharge
     can_soc = 5;
+  } else if ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) {
+    if (can_soc > 98)
+      can_soc = 98;
+  } else if (bms_soc >= 99 && charge_current_limit == 0) {
+    can_soc = 100;
   }
   put_u16le(&data[0], can_soc);
   put_u16le(&data[2], bms_soh);
-  can_ok = send_can_std(CAN_ID_SOC, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 4) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_SOC, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 4);
 
   memset(data, 0, 8);
   put_u16le(&data[0], (uint16_t)round_to_i16(bms_voltage * 100.0f));
   put_u16le(&data[2], (uint16_t)round_to_i16(bms_current * 10.0f));
   put_u16le(&data[4], (uint16_t)round_to_i16(bms_temp * 10.0f));
-  can_ok = send_can_std(CAN_ID_STATUS, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 6) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_STATUS, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 6);
 
   memset(data, 0, 8);
 #if CAN_PROTOCOL_DEYE_V33
@@ -2871,7 +3025,7 @@ static void send_all_frames(void) {
   data[5] = can_dy_a5;
   data[6] = can_dy_e6;
   data[7] = 0;
-  can_ok = send_can_std(CAN_ID_PROTECT, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_PROTECT, data, 8);
 #else
   // 0x359 Pylontech: Bytes 0..1 Protection, Bytes 2..3 Alarm, Byte 4 Module count, Bytes 5..6 'P' 'N', Byte 7 0
   data[0] = can_protect_b0;
@@ -2882,13 +3036,10 @@ static void send_all_frames(void) {
   data[5] = 'P';
   data[6] = 'N';
   data[7] = 0;
-  can_ok = send_can_std(CAN_ID_PROTECT, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_PROTECT, data, 8);
 #endif
 
   // 0x35C: Request / Enable flags
-  // Bit 7 (0x80) = Charge enable: active only if data valid, not inhibited, CCL > 0
-  // Bit 6 (0x40) = Discharge enable: active only if data valid, not inhibited, DCL > 0, no SC
-  // Bit 3 (0x08) = Request Full Charge (Pylontech v1.2+ for balancing/equalization or low capacity recharge)
   memset(data, 0, 8);
   uint8_t req_flags = 0x00;
   if (bms_data_valid && !pack_imbalance_inhibit) {
@@ -2899,14 +3050,14 @@ static void send_all_frames(void) {
       if (!charge_cell_ov_inhibit && !charge_temp_inhibit && !bank_all_packs_standby && charge_current_limit > 0) {
         req_flags |= 0x80;
         if (bank_low_capacity_warn)
-          req_flags |= 0x08; // Low capacity: request inverter grid/generator charging
+          req_flags |= 0x08;
       }
     }
     if (!discharge_cell_uv_inhibit && !discharge_temp_inhibit && !bank_sc_protect && discharge_current_limit > 0)
       req_flags |= 0x40;
   }
   data[0] = req_flags;
-  can_ok = send_can_std(CAN_ID_FLAGS, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 2) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_FLAGS, data, CAN_PROTOCOL_DEYE_V33 ? 8 : 2);
 
 #if CAN_PROTOCOL_DEYE_V33
   memset(data, 0, 8);
@@ -2931,7 +3082,7 @@ static void send_all_frames(void) {
   if (total_cap_01ah > 0xFFFFU)
     total_cap_01ah = 0xFFFFU;
   put_u16le(&data[6], (uint16_t)total_cap_01ah);
-  can_ok = send_can_std(CAN_ID_BRAND, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_BRAND, data, 8);
 
   memset(data, 0, 8);
   uint16_t cell_max = (bms_data_valid && bank_max_cell_mv != 0) ? bank_max_cell_mv : 0;
@@ -2940,44 +3091,44 @@ static void send_all_frames(void) {
   put_u16le(&data[2], cell_min);
   put_u16le(&data[4], (uint16_t)round_to_i16(bank_temp_max * 10.0f));
   put_u16le(&data[6], (uint16_t)round_to_i16(bank_temp_min * 10.0f));
-  can_ok = send_can_std(CAN_ID_CELL_EXTREMES, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_CELL_EXTREMES, data, 8);
 
   static const uint8_t deye_cfg[8] = {0x20, 0x08, 0x21, 0x02, 0x00, 0x00, 0x00, 0x00};
-  can_ok = send_can_std(CAN_ID_DEYE_CFG, deye_cfg, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_DEYE_CFG, deye_cfg, 8);
 
   memset(data, 0, 8);
   uint8_t norm_cnt = 0, no_chg_cnt = 0, no_dsg_cnt = 0;
-  if (bms_data_valid) {
-    for (uint8_t i = 0; i < 16U; i++) {
-      if (pack_telem[i].online) {
-        if (!pack_telem[i].protect_active)
-          norm_cnt++;
-        if (!pack_telem[i].charge_ok)
-          no_chg_cnt++;
-        if (!pack_telem[i].discharge_ok)
-          no_dsg_cnt++;
-      }
-    }
-  } else {
-    norm_cnt = bms_pack_count;
-  }
   uint8_t lost_cnt = 0;
   uint16_t pend_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
   for (uint8_t i = 0; i < 16U; i++) {
     if (pend_lost & (1U << i))
       lost_cnt++;
   }
+  if (bms_data_valid) {
+    for (uint8_t i = 0; i < 16U; i++) {
+      if (pack_telem[i].online) {
+        if (!pack_telem[i].protect_active)
+          norm_cnt++;
+        if (!pack_effective_charge_ok(&pack_telem[i]))
+          no_chg_cnt++;
+        if (!pack_effective_discharge_ok(&pack_telem[i]))
+          no_dsg_cnt++;
+      }
+    }
+  } else {
+    lost_cnt = bms_pack_count;
+  }
   data[0] = norm_cnt;
   data[1] = no_chg_cnt;
   data[2] = no_dsg_cnt;
   data[3] = lost_cnt;
   data[4] = bms_pack_count;
-  can_ok = send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8);
 
   memset(data, 0, 8);
   put_u16le(&data[0], charge_current_limit);
   put_u16le(&data[2], discharge_current_limit);
-  can_ok = send_can_std(CAN_ID_GRID_LIMITS, data, 8) && can_ok;
+  can_ok = can_ok && send_can_std(CAN_ID_GRID_LIMITS, data, 8);
 
   watchdog_feed();
   if (bms_data_valid && can_ok) {
@@ -3063,6 +3214,7 @@ static void bms_advance_poll_address(uint32_t now) {
 
   if (bg_probe_in_flight) {
     bg_probe_in_flight = false;
+    bg_probe_is_lost = false;
     for (uint8_t i = 0; i < 16; i++) {
       if (fast_poll_mask & (1 << i)) {
         current_addr_index = i;
@@ -3088,11 +3240,15 @@ static void bms_advance_poll_address(uint32_t now) {
   // Fast sweep complete for all latched packs
   bms_aggregate_data();
 
-  // Background discovery probe check: prioritize previously seen lost packs first
+  // Background discovery probe check: alternate 1:1 between lost packs and unpolled Hot-Plug addresses
   if ((fast_poll_mask != 0xFFFF) && (now - last_bg_probe_ms >= BG_PROBE_INTERVAL_MS)) {
     uint8_t cand = 0xFF;
     uint16_t pending_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
-    if (pending_lost != 0) {
+    uint16_t unknown_mask = (uint16_t)(~fast_poll_mask & (uint16_t)(~pending_lost) & 0xFFFFU);
+    bool check_lost = (pending_lost != 0U) && (unknown_mask == 0U || bg_probe_prefer_lost);
+    if (pending_lost != 0U && unknown_mask != 0U)
+      bg_probe_prefer_lost = !bg_probe_prefer_lost;
+    if (check_lost) {
       for (uint8_t s = 0; s < 16; s++) {
         uint8_t c = (lost_probe_cursor + s) & 0x0F;
         if (pending_lost & (1U << c)) {
@@ -3114,6 +3270,7 @@ static void bms_advance_poll_address(uint32_t now) {
     if (cand != 0xFF) {
       last_bg_probe_ms = now;
       bg_probe_in_flight = true;
+      bg_probe_is_lost = ((pending_lost & (1U << cand)) != 0U);
       current_addr_index = cand;
       return;
     }
@@ -3275,14 +3432,28 @@ int main(void) {
       bridge_sweep_tick(now);
     }
 
+    uint8_t fast_cnt = 0;
+    if (fast_poll_enabled && fast_poll_mask != 0) {
+      for (uint8_t i = 0; i < 16; i++) {
+        if (fast_poll_mask & (1U << i))
+          fast_cnt++;
+      }
+    }
+    uint32_t fast_window_ms = (uint32_t)fast_cnt * 650UL + 2000UL;
+    if (fast_window_ms < BMS_DEFAULT_TIMEOUT_MS)
+      fast_window_ms = BMS_DEFAULT_TIMEOUT_MS;
     uint32_t comm_timeout_ms =
         pcs_bridge_mode ? (BR_SWEEP_MAX_MS + 2000UL)
                         : ((fast_poll_enabled && fast_poll_mask == 0)
                                ? 10500UL
-                               : BMS_DEFAULT_TIMEOUT_MS);
+                               : fast_window_ms);
     if (millis() - last_bms_response_ms > comm_timeout_ms) {
       agg_reset(); // не змішувати старі накопичення з новими після відновлення
       sweep_seen_mask = 0;
+      fast_poll_mask = 0;
+      lost_pack_mask = 0;
+      bg_probe_in_flight = false;
+      bg_probe_is_lost = false;
       bms_data_valid = false;
       bms_voltage = BATTERY_VOLTAGE_DEFAULT;
       bms_current = BATTERY_CURRENT_DEFAULT;
@@ -3294,9 +3465,12 @@ int main(void) {
       charge_voltage_limit = profile_charge_voltage_limit;
       charge_current_limit = CHARGE_CURRENT_LIMIT_DEFAULT;
       discharge_current_limit = DISCHARGE_CURRENT_LIMIT_DEFAULT;
+      prev_charge_packs = 0;
       charge_cell_ov_inhibit = false;
       charge_temp_inhibit = false;
-      charge_temp_derate = false;
+      charge_cold_derate = false;
+      charge_warm_derate = false;
+      charge_hot_derate = false;
       discharge_cell_uv_inhibit = false;
       discharge_temp_inhibit = false;
       pack_imbalance_inhibit = false;
@@ -3317,12 +3491,9 @@ int main(void) {
       asymmetry_clean_count = 0;
       for (uint8_t i = 0; i < 16; i++) {
         pack_ov_protect_latched[i] = false;
-        pack_telem[i].online = false;
-        pack_telem[i].protect_active = false;
-        pack_telem[i].charge_ok = false;
-        pack_telem[i].discharge_ok = false;
-        pack_telem[i].in_standby = false;
+        pack_telem_clear(i);
         pack_miss_count[i] = 0;
+        lost_probe_tries[i] = 0;
       }
       bank_max_cell_mv = 0;
       bank_min_cell_mv = 0xFFFF;

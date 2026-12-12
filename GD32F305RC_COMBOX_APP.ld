@@ -36,6 +36,7 @@ SECTIONS
     KEEP(*(.isr_vector))
     . = ALIGN(4);
   } >FLASH
+  ASSERT(SIZEOF(.isr_vector) >= 0x154, "G5RC bootloader slot at offset 0x150 must stay inside .isr_vector")
 
   .text :
   {
