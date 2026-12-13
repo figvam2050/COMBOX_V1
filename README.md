@@ -4,7 +4,7 @@
 
 Прошивка PlatformIO для мікроконтролера **GD32F305RCT6** (Cortex-M4F, 256K Flash, 96K RAM), яка виконує роль інтелектуального шлюзу між акумуляторним банком **Vision V-LFP48100 (15S LiFePO4)** та гібридним інвертором **Deye** (протокол CAN Lithium Mode 00: фірмовий `DY001` V3.3 або класичний `Pylontech CAN v2.0.6`, 500 кбіт/с).
 
-Єдине джерело коду прошивки — [`src/main.cpp`](src/main.cpp) (3534 рядки, чистий FSM, без RTOS).
+Єдине джерело коду прошивки — [`src/main.cpp`](src/main.cpp) (3641 рядок, чистий FSM, без RTOS).
 
 ---
 
@@ -107,7 +107,7 @@
 | | [`SAFETY_AND_ALARMS.md`](SAFETY_AND_ALARMS.md) | Захисні пороги, 3-рівнева класифікація аварій, мапінг бітів `r25..r28` ↔ `0x359`/`0x35C`, коди `LED1`, коди `Li-BMS` Deye |
 | | [`ALARMS_SIMULATION_TEST.md`](ALARMS_SIMULATION_TEST.md) | Ізольована тестова прошивка `genericGD32F305_alarm_test` та результати живого тесту 16 сценаріїв аварій на Deye (`09.12.2026`) |
 | | [`BALANCE_AUTO.md`](BALANCE_AUTO.md) | Профілі `54.0 / 53.2 / 51.0 В`, Pre-Taper `3420 мВ`, ручна гойдалка `DIP5 = ON` |
-| **Журнал і беклог** | [`PROJECT_HISTORY.md`](PROJECT_HISTORY.md) | Хронологія розробки (`08.10..12.12.2026`), польові тести з Deye, аудит комірок, матриця `Q1–Q26` |
+| **Журнал і беклог** | [`PROJECT_HISTORY.md`](PROJECT_HISTORY.md) | Хронологія розробки (`08.10..13.12.2026`), польові тести з Deye, аудит комірок, матриця `Q1–Q26` |
 | | [`UNRESOLVED_PROPOSALS.md`](UNRESOLVED_PROPOSALS.md) | Пріоритезований беклог відкритих пропозицій та 12 непорушних інженерних табу |
 | **Утиліти та дослідження** | [`original_firmware/ORIGINAL_FIRMWARE.md`](original_firmware/ORIGINAL_FIRMWARE.md) | Повний реверс-інжиніринг заводської прошивки Felicity Solar G5RC (1400+ рядків) |
 | | [`can_sniffer/README.md`](can_sniffer/README.md) | CAN-сніфер для ESP32 (режим ACK) та Arduino Nano для тестування COM-Box без інвертора |
@@ -133,9 +133,9 @@ pio run -e genericGD32F305_alarm_test  # ізольована стендова �
   - `genericGD32F305_app` — образ на **`0x08004000`** (регіон **192 КБ**): ST-Link/DAPLink пише лише область застосунку, заводський bootloader `0x08000000..0x08003FFF` зберігається. `generate_hex.py` автоматично прописує магічний dword `G5RC` на зсуві `0x150` (bootloader перевіряє `0x08004150` та валідність початкового SP).
   - `genericGD32F305_alarm_test` — окрема автономна збірка (`0x08000000`, `-D ALARM_TEST_MODE=1`) для живої перевірки реакції інвертора на 16 аварійних сценаріїв `DIP 1..4` і протоколи `DY001`/`PYLON` (`DIP 5`); артефакти в `compiled_firmware_alarm_test/`.
 - **Автоматичне визначення програматора (ST-Link / DAPLink)**: завдяки пре-скрипту [`detect_probe.py`](detect_probe.py) PlatformIO перед завантаженням опитує USB-шину. Якщо виявлено WeAct DAPLink (CMSIS-DAP) — автоматично активується `upload_protocol = cmsis-dap` (швидкість SWD 4 МГц); якщо ST-Link — `upload_protocol = stlink`. Обидва типи відладчиків працюють без ручного редагування конфігурації.
-- **Актуальні характеристики збірки (12.12.2026, `pio run`):**
-  - Бойові `genericGD32F305` / `genericGD32F305_app`: **Flash** — **`24 172 Б`** (`9.2%` від 256 КБ; `compiled_firmware_app/firmware.bin` = `24 672 Б` із патчем `G5RC`), **RAM** — **`2 808 Б`** (`5.7%`).
-  - Стендова `genericGD32F305_alarm_test`: **Flash** — **`24 348 Б`** (`9.3%`), **RAM** — **`2 808 Б`** (`5.7%`).
+- **Актуальні характеристики збірки (13.12.2026, `pio run`):**
+  - Бойові `genericGD32F305` / `genericGD32F305_app`: **Flash** — **`25 384 Б`** (`9.7%` від 256 КБ; `compiled_firmware_app/firmware.bin` = `25 884 Б` із патчем `G5RC`), **RAM** — **`3 076 Б`** (`6.3%`).
+  - Стендова `genericGD32F305_alarm_test`: **Flash** — **`25 584 Б`** (`9.8%`, `compiled_firmware_alarm_test/firmware.bin` = `26 084 Б`), **RAM** — **`3 076 Б`** (`6.3%`).
 - **⚠️ `pio run` перезаписує `compiled_firmware/firmware.bin/.hex`** — перед збіркою зробіть бекап, якщо поточний бінарник потрібен.
 - `compiled_firmware/firmware.bin` і `.hex` оновлюються автоматично після кожного білда.
 - Історична порівняльна збірка (dpsk8) займала 8716 Б Flash / 1140 Б RAM.
