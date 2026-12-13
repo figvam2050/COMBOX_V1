@@ -560,20 +560,7 @@ typedef struct {
 static PackTelemetry pack_telem[16];
 
 static void pack_telem_clear(uint8_t idx) {
-  PackTelemetry *pt = &pack_telem[idx];
-  pt->online = false;
-  pt->protect_active = false;
-  pt->charge_ok = false;
-  pt->discharge_ok = false;
-  pt->in_standby = false;
-  pt->sc_protect = false;
-  pt->mos_ot_protect = false;
-  pt->low_cap_warn = false;
-  pt->asym_clamp = false;
-  pt->zero_curr_high_streak = 0;
-  pt->py_p0 = pt->py_p1 = pt->py_a2 = pt->py_a3 = 0;
-  pt->dy_p0 = pt->dy_p1 = pt->dy_p2 = pt->dy_p3 = 0;
-  pt->dy_a4 = pt->dy_a5 = pt->dy_e6 = 0;
+  memset(&pack_telem[idx], 0, sizeof(PackTelemetry));
 }
 
 static uint16_t charge_voltage_limit = CHARGE_VOLTAGE_LIMIT_STATIC;
@@ -687,24 +674,31 @@ static void rs485_init(void) {
   usart_enable(UART_BMS);
 }
 
+static void pcs_mirror_push_ex(uint8_t b, bool frame_start); // defined below
+static void pcs_mirror_pump(void);
+
+static void uart_clear_hw_errors(uint32_t periph) {
+  // GD32F30x ORERR/NERR/FERR/PERR are read-only and cleared only by STAT0 -> DATA read sequence.
+  uint32_t st = USART_STAT0(periph);
+  if ((st & (USART_STAT0_ORERR | USART_STAT0_NERR | USART_STAT0_FERR | USART_STAT0_PERR)) != 0U) {
+    (void)USART_DATA(periph);
+  }
+}
+
 static void rs485_send_byte(uint8_t data) {
   usart_data_transmit(USART0, data);
-  while (usart_flag_get(USART0, USART_FLAG_TBE) == RESET)
-    ;
+  while (usart_flag_get(USART0, USART_FLAG_TBE) == RESET) {
+    pcs_mirror_pump();
+  }
 }
 
 static void rs485_clear_errors(void) {
-  usart_flag_clear(USART0, USART_FLAG_ORERR);
-  usart_flag_clear(USART0, USART_FLAG_NERR);
-  usart_flag_clear(USART0, USART_FLAG_FERR);
-  usart_flag_clear(USART0, USART_FLAG_PERR);
+  uart_clear_hw_errors(USART0);
 }
-
-static void pcs_mirror_push(uint8_t b); // defined with the PCS-485 block below
 
 static void rs485_flush_rx(void) {
   while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET)
-    pcs_mirror_push((uint8_t)usart_data_receive(USART0)); // залишкові байти обірваного кадру
+    (void)usart_data_receive(USART0); // відкинути залишкові уламки, не склеюючи їх у дзеркалі
   rs485_clear_errors();
 }
 
@@ -723,12 +717,13 @@ static void rs485_flush_rx(void) {
 //   PRODUCTION KEEPS DIP3 OFF — 13.10 analysis: the inverter would read raw
 //   packs over RS485, bypassing our CCL stop-tap aggregation; this mode is
 //   research/diagnostics (DEYE_CAN_RS485_BASE.md §Q23, TODO §5.1).
-#define PCS_GAP_MS 5           // ~3.5 idle chars at 9600 (3.65 ms): Modbus frame gap
-#define PCS_RESP_FIRST_MS 300  // BMS must start answering within this
-#define PCS_RESP_MAX_MS 1000   // whole bridged response hard cap
-#define PCS_RESP_STALL_MS 200  // give up on a 1..3 byte fragment after this
-#define PCS_NOISE_MIN_LEN 4    // shorter bursts (floating bus) are noise
-#define BR_SWEEP_MAX_MS 15000UL // inverter loop ≈13 s for 16 addrs @ ~400 ms
+#define PCS_GAP_MS 5             // ~3.5 idle chars at 9600 (3.65 ms): incoming request gap
+#define PCS_BMS_RESP_GAP_MS 12   // matches BMS_RESP_GAP_MS for slow Vision inter-byte gaps
+#define PCS_RESP_FIRST_MS 600    // matches BMS_TIMEOUT_MS for balancing Vision BMS
+#define PCS_RESP_MAX_MS 1200     // whole bridged response hard cap
+#define PCS_RESP_STALL_MS 200    // give up on a 1..3 byte fragment after this
+#define PCS_NOISE_MIN_LEN 4      // shorter bursts (floating bus) are noise
+#define BR_SWEEP_MAX_MS 15000UL  // inverter loop ≈13 s for 16 addrs @ ~400 ms
 
 static void watchdog_feed(void);
 static bool bms_parse_response(uint8_t expected_addr);
@@ -758,10 +753,7 @@ static void pcs_uart_init(void) {
 // without this an overrun taken while the main loop is blocked (CAN burst)
 // could stick on the PCS port and wedge its receive path.
 static void pcs_clear_errors(void) {
-  usart_flag_clear(PCS_UART, USART_FLAG_ORERR);
-  usart_flag_clear(PCS_UART, USART_FLAG_NERR);
-  usart_flag_clear(PCS_UART, USART_FLAG_FERR);
-  usart_flag_clear(PCS_UART, USART_FLAG_PERR);
+  uart_clear_hw_errors(PCS_UART);
 }
 
 static uint32_t pcs_led_off_ms = 0;
@@ -771,27 +763,45 @@ static void pcs_led_activity(void) {
 }
 
 // --- mirror ring buffer (DIP3 OFF); single-threaded polling, no volatile ---
-static uint8_t pcs_mirror_q[256];
+#define PCS_MIRROR_FRAME_START 0x0100U
+static uint16_t pcs_mirror_q[256];
 static uint16_t pcs_mirror_head = 0;
 static uint16_t pcs_mirror_tail = 0;
 static bool pcs_bridge_mode = false;
+static bool pcs_mirror_tc_idle = true;
+static uint32_t pcs_mirror_idle_ms = 0;
 
-static void pcs_mirror_push(uint8_t b) {
+static void pcs_mirror_push_ex(uint8_t b, bool frame_start) {
   if (pcs_bridge_mode)
     return; // PCS port belongs to the inverter in bridge mode
-  uint16_t next = (uint16_t)((pcs_mirror_head + 1) & 0xFF);
+  uint16_t next = (uint16_t)((pcs_mirror_head + 1U) & 0xFFU);
   if (next == pcs_mirror_tail)
     return; // listener too slow — drop, never block the BMS path
-  pcs_mirror_q[pcs_mirror_head] = b;
+  pcs_mirror_q[pcs_mirror_head] = (uint16_t)b | (frame_start ? PCS_MIRROR_FRAME_START : 0U);
   pcs_mirror_head = next;
   pcs_led_activity();
 }
 
 static void pcs_mirror_pump(void) {
-  if (pcs_mirror_head != pcs_mirror_tail &&
-      usart_flag_get(PCS_UART, USART_FLAG_TBE) != RESET) {
-    usart_data_transmit(PCS_UART, pcs_mirror_q[pcs_mirror_tail]);
-    pcs_mirror_tail = (uint16_t)((pcs_mirror_tail + 1) & 0xFF);
+  if (!pcs_mirror_tc_idle && usart_flag_get(PCS_UART, USART_FLAG_TC) != RESET) {
+    pcs_mirror_tc_idle = true;
+    pcs_mirror_idle_ms = millis();
+  }
+  if (pcs_mirror_head == pcs_mirror_tail)
+    return;
+  uint16_t item = pcs_mirror_q[pcs_mirror_tail];
+  if ((item & PCS_MIRROR_FRAME_START) != 0U) {
+    if (!pcs_mirror_tc_idle)
+      return;
+    // Wait >= 5 ms after TC so SysTick rounding always exceeds 3.65 ms (Modbus 3.5 char)
+    if (pcs_mirror_idle_ms != 0U && (millis() - pcs_mirror_idle_ms) < 5U)
+      return;
+  }
+  if (usart_flag_get(PCS_UART, USART_FLAG_TBE) != RESET) {
+    usart_flag_clear(PCS_UART, USART_FLAG_TC);
+    usart_data_transmit(PCS_UART, (uint8_t)(item & 0xFFU));
+    pcs_mirror_tail = (uint16_t)((pcs_mirror_tail + 1U) & 0xFFU);
+    pcs_mirror_tc_idle = false;
     pcs_led_activity(); // LED3 follows the line until the queue drains
   }
 }
@@ -880,6 +890,26 @@ static bool pcs_bridge_finish(void) {
   return true; // informational only — own polling never resumes in bridge mode
 }
 
+static void rs485_send_frame_and_wait_tc(const uint8_t *buf, uint16_t len, bool mirror) {
+  usart_flag_clear(USART0, USART_FLAG_TC);
+  // No DE pin on CA-IS3080WX (auto-direction): shift frame out, then wait for TC and discard
+  // any transient release echo before switching to RX.
+  for (uint16_t i = 0; i < len; i++) {
+    rs485_send_byte(buf[i]);
+    if (mirror)
+      pcs_mirror_push_ex(buf[i], i == 0U);
+    if (!mirror)
+      pcs_poll_service(millis()); // keep UART4 RX from overrunning in bridge mode
+  }
+  uint32_t tc_t0 = millis();
+  while (usart_flag_get(USART0, USART_FLAG_TC) == RESET && (millis() - tc_t0) < 3U) {
+    pcs_poll_service(millis());
+  }
+  while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET)
+    (void)usart_data_receive(USART0);
+  rs485_clear_errors();
+}
+
 // Bridge step: runs once per main-loop pass. Returns true when a bridged
 // transaction just finished (ignored by the caller — while DIP3 is ON the
 // box sends no polls of its own).
@@ -892,10 +922,7 @@ static bool pcs_bridge_step(uint32_t now) {
     pcs_clear_errors(); // drop UART4 overrun left by a blocked loop pass
     uart_rx_index = 0;
     gpio_bit_set(LED_BMS485_PORT, LED_BMS485_PIN);
-    for (uint16_t i = 0; i < inv_frame_n; i++) {
-      rs485_send_byte(inv_frame[i]);
-      pcs_poll_service(millis()); // keep UART4 RX from overrunning
-    }
+    rs485_send_frame_and_wait_tc(inv_frame, inv_frame_n, false);
     br_sent_ms = millis();
     br_got = false;
     br_state = BR_WAIT_RESP;
@@ -914,8 +941,17 @@ static bool pcs_bridge_step(uint32_t now) {
       if (uart_rx_index < sizeof(uart_rx_buffer))
         uart_rx_buffer[uart_rx_index++] = b;
     }
-    if (br_got && uart_rx_index >= PCS_NOISE_MIN_LEN &&
-        (now - br_last_ms) >= PCS_GAP_MS) {
+    bool br_len_done = (inv_frame_n == 8U && (inv_frame[1] == 0x03U || inv_frame[1] == 0x04U) &&
+                        uart_rx_index >= 5U && uart_rx_buffer[0] == inv_frame[0] &&
+                        uart_rx_buffer[1] == inv_frame[1] && uart_rx_buffer[2] >= 2U &&
+                        (uart_rx_buffer[2] % 2U) == 0U && uart_rx_buffer[2] <= 250U &&
+                        uart_rx_index >= (uint16_t)(5U + uart_rx_buffer[2]));
+    bool br_exc_done = (inv_frame_n == 8U && uart_rx_index >= 5U &&
+                        uart_rx_buffer[0] == inv_frame[0] &&
+                        uart_rx_buffer[1] == (uint8_t)(inv_frame[1] | 0x80U));
+    bool br_gap_done = (br_got && uart_rx_index >= PCS_NOISE_MIN_LEN &&
+                        (now - br_last_ms) >= PCS_BMS_RESP_GAP_MS);
+    if (br_len_done || br_exc_done || br_gap_done) {
       // Feed CAN/balance only from telemetry window reads (FC03 start=0x0000) matching the queried address.
       bool is_tele_read = (inv_frame_n == 8U && inv_frame[1] == 0x03U &&
                            inv_frame[2] == 0x00U && inv_frame[3] == 0x00U &&
@@ -935,13 +971,21 @@ static bool pcs_bridge_step(uint32_t now) {
   }
 
   case BR_FWD_RESP: {
+    usart_flag_clear(PCS_UART, USART_FLAG_TC);
     for (uint16_t i = 0; i < uart_rx_index; i++) {
       usart_data_transmit(PCS_UART, uart_rx_buffer[i]);
       while (usart_flag_get(PCS_UART, USART_FLAG_TBE) == RESET)
-        ;
+        pcs_poll_service(millis());
       pcs_led_activity();
       pcs_poll_service(millis());
     }
+    uint32_t tc_t0 = millis();
+    while (usart_flag_get(PCS_UART, USART_FLAG_TC) == RESET && (millis() - tc_t0) < 3U) {
+    }
+    while (usart_flag_get(PCS_UART, USART_FLAG_RBNE) != RESET)
+      (void)usart_data_receive(PCS_UART);
+    pcs_clear_errors();
+    inv_rx_n = 0;
     return pcs_bridge_finish();
   }
 
@@ -949,6 +993,8 @@ static bool pcs_bridge_step(uint32_t now) {
     return pcs_bridge_finish();
   }
 }
+
+static uint32_t last_search_finish_ms = 0;
 
 // DIP3 mode switch; deferred while a bridge transaction is in flight
 // (retried from the 250 ms DIP poll until the bridge goes idle).
@@ -960,9 +1006,14 @@ static void pcs_mode_apply(uint8_t code) {
     return; // busy — keep the old mode for now
   pcs_bridge_mode = bridge;
   pcs_mirror_head = pcs_mirror_tail = 0;
+  pcs_mirror_tc_idle = true;
+  pcs_mirror_idle_ms = 0;
+  last_search_finish_ms = 0;
   inv_rx_n = 0;
   // Drop a half-built sweep and reset fast_poll_mask so bridge never leaves zombie packs.
   fast_poll_mask = 0;
+  lost_pack_mask = 0;
+  memset(lost_probe_tries, 0, sizeof(lost_probe_tries));
   bg_probe_in_flight = false;
   bg_probe_is_lost = false;
   br_sweep_start_ms = 0;
@@ -975,32 +1026,21 @@ static void bms_send_query(uint8_t addr_index) {
   rs485_flush_rx();
   uart_rx_index = 0;
   gpio_bit_set(LED_BMS485_PORT, LED_BMS485_PIN); // poll in flight
-  // No DE pin on the transceiver (auto-direction, ORIGINAL_FIRMWARE.md §14.3):
-  // just shift the frame out; direction switches in hardware.
-  for (uint8_t i = 0; i < 8; i++) {
-    rs485_send_byte(BMS_QUERY_TABLE[addr_index][i]);
-    pcs_mirror_push(BMS_QUERY_TABLE[addr_index][i]); // no-op in bridge mode
-  }
+  rs485_send_frame_and_wait_tc(BMS_QUERY_TABLE[addr_index], 8U, true);
 }
 
 static void bms_send_search_query(uint8_t addr_index) {
   rs485_flush_rx();
   uart_rx_index = 0;
   gpio_bit_set(LED_BMS485_PORT, LED_BMS485_PIN); // poll in flight
-  for (uint8_t i = 0; i < 8; i++) {
-    rs485_send_byte(BMS_SEARCH_QUERY_TABLE[addr_index][i]);
-    pcs_mirror_push(BMS_SEARCH_QUERY_TABLE[addr_index][i]); // no-op in bridge mode
-  }
+  rs485_send_frame_and_wait_tc(BMS_SEARCH_QUERY_TABLE[addr_index], 8U, true);
 }
 
 static void bms_send_wakeup_query(uint8_t addr_index) {
   rs485_flush_rx();
   uart_rx_index = 0;
   gpio_bit_set(LED_BMS485_PORT, LED_BMS485_PIN); // poll in flight
-  for (uint8_t i = 0; i < 8; i++) {
-    rs485_send_byte(BMS_WAKEUP_QUERY_TABLE[addr_index][i]);
-    pcs_mirror_push(BMS_WAKEUP_QUERY_TABLE[addr_index][i]); // mirror for diagnostics
-  }
+  rs485_send_frame_and_wait_tc(BMS_WAKEUP_QUERY_TABLE[addr_index], 8U, true);
 }
 
 // Non-blocking RS-485 BMS polling FSM step (mirror mode only; DIP3 bridge mode handles own)
@@ -1031,6 +1071,7 @@ static void bms_poll_step(uint32_t now) {
           }
         }
         last_bms_finish = now;
+        last_search_finish_ms = 0;
         boot_search_passes = 0;
         bms_fsm_state = BMS_FSM_IDLE;
         break;
@@ -1041,6 +1082,7 @@ static void bms_poll_step(uint32_t now) {
           boot_search_passes++;
           if (boot_search_passes >= 2U) {
             current_addr_index = 0;
+            last_search_finish_ms = 0;
             bms_fsm_state = BMS_FSM_IDLE;
             break;
           }
@@ -1048,6 +1090,10 @@ static void bms_poll_step(uint32_t now) {
         }
         break;
       }
+    }
+    // Enforce >= 5 ms (>= 3.65 ms Modbus 3.5 char) gap between consecutive Boot Search requests
+    if (last_search_finish_ms != 0U && (now - last_search_finish_ms) < 5U) {
+      break;
     }
     bms_send_search_query(search_addr_index);
     bms_fsm_query_ms = now;
@@ -1059,7 +1105,7 @@ static void bms_poll_step(uint32_t now) {
   case BMS_FSM_BOOT_SEARCH_WAIT: {
     while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET) {
       uint8_t byte = (uint8_t)usart_data_receive(USART0);
-      pcs_mirror_push(byte);
+      pcs_mirror_push_ex(byte, uart_rx_index == 0U);
       if (uart_rx_index < sizeof(uart_rx_buffer)) {
         uart_rx_buffer[uart_rx_index++] = byte;
       } else {
@@ -1078,6 +1124,7 @@ static void bms_poll_step(uint32_t now) {
           modbus_crc16(uart_rx_buffer, BMS_SEARCH_RESPONSE_LEN) == 0) {
         search_found_mask |= (1 << search_addr_index);
       }
+      last_search_finish_ms = now;
       search_addr_index++;
       bms_fsm_state = BMS_FSM_BOOT_SEARCH_SEND;
       break;
@@ -1094,6 +1141,7 @@ static void bms_poll_step(uint32_t now) {
           modbus_crc16(uart_rx_buffer, exp_len) == 0) {
         search_found_mask |= (1 << search_addr_index);
       }
+      last_search_finish_ms = now;
       search_addr_index++;
       bms_fsm_state = BMS_FSM_BOOT_SEARCH_SEND;
       break;
@@ -1103,6 +1151,7 @@ static void bms_poll_step(uint32_t now) {
     if (uart_rx_index == 0 && (now - bms_fsm_query_ms) >= BMS_SEARCH_TIMEOUT_MS) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
+      last_search_finish_ms = now;
       search_addr_index++;
       bms_fsm_state = BMS_FSM_BOOT_SEARCH_SEND;
       break;
@@ -1112,6 +1161,7 @@ static void bms_poll_step(uint32_t now) {
     if ((now - bms_fsm_query_ms) >= 250) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
+      last_search_finish_ms = now;
       search_addr_index++;
       bms_fsm_state = BMS_FSM_BOOT_SEARCH_SEND;
       break;
@@ -1122,32 +1172,39 @@ static void bms_poll_step(uint32_t now) {
   case BMS_FSM_IDLE: {
     if (now - last_bms_start >= BMS_POLL_PERIOD_MS && now - last_bms_finish >= BMS_POLL_GAP_MS) {
       last_bms_start = now;
-      // Standby prevention during DIP5 manual balancing (charge phase only):
-      // Periodically (every ~3 seconds) send FC06 round-robin across active packs
-      // to keep Charge MOSFET alive/awake without disturbing micro-discharge phase.
+      // Standby prevention during DIP5 manual balancing (charge phase only, safety-gated):
+      // Periodically (every ~3 seconds) send FC06 round-robin across eligible active packs
+      // to keep Charge MOSFET alive/awake without disturbing micro-discharge phase or charge inhibits.
       if (((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) &&
           !bal_swing_discharge_phase &&
+          !charge_temp_inhibit && !charge_cell_ov_inhibit &&
+          !pack_imbalance_inhibit && !bank_sc_protect &&
           (now - last_wakeup_send_ms >= 3000)) {
         static uint8_t wakeup_addr_index = 0;
         uint16_t active_mask = (fast_poll_enabled && fast_poll_mask != 0)
                                    ? fast_poll_mask
                                    : ((pack_ever_seen_mask != 0) ? pack_ever_seen_mask : (uint16_t)(1U << current_addr_index));
+        bool found_wakeup = false;
         uint8_t target_idx = current_addr_index;
         for (uint8_t k = 0; k < 16; k++) {
           uint8_t cand = (uint8_t)((wakeup_addr_index + k) & 0x0F);
-          if (active_mask & (1U << cand)) {
+          if ((active_mask & (1U << cand)) &&
+              !pack_ov_protect_latched[cand] && !pack_telem[cand].protect_active) {
             target_idx = cand;
             wakeup_addr_index = (uint8_t)((cand + 1) & 0x0F);
+            found_wakeup = true;
             break;
           }
         }
         last_wakeup_send_ms = now;
-        wakeup_sent_idx = target_idx;
-        bms_send_wakeup_query(target_idx);
-        bms_fsm_query_ms = now;
-        bms_fsm_last_byte_ms = now;
-        bms_fsm_state = BMS_FSM_WAIT_WAKEUP_RESP;
-        break;
+        if (found_wakeup) {
+          wakeup_sent_idx = target_idx;
+          bms_send_wakeup_query(target_idx);
+          bms_fsm_query_ms = now;
+          bms_fsm_last_byte_ms = now;
+          bms_fsm_state = BMS_FSM_WAIT_WAKEUP_RESP;
+          break;
+        }
       }
       bms_send_query(current_addr_index);
       bms_fsm_query_ms = now;
@@ -1160,7 +1217,7 @@ static void bms_poll_step(uint32_t now) {
   case BMS_FSM_WAIT_WAKEUP_RESP: {
     while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET) {
       uint8_t byte = (uint8_t)usart_data_receive(USART0);
-      pcs_mirror_push(byte);
+      pcs_mirror_push_ex(byte, uart_rx_index == 0U);
       if (uart_rx_index < sizeof(uart_rx_buffer)) {
         uart_rx_buffer[uart_rx_index++] = byte;
       }
@@ -1188,7 +1245,7 @@ static void bms_poll_step(uint32_t now) {
   case BMS_FSM_WAIT_RESP: {
     while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET) {
       uint8_t byte = (uint8_t)usart_data_receive(USART0);
-      pcs_mirror_push(byte);
+      pcs_mirror_push_ex(byte, uart_rx_index == 0U);
       if (uart_rx_index < sizeof(uart_rx_buffer)) {
         uart_rx_buffer[uart_rx_index++] = byte;
       } else {
@@ -1244,9 +1301,13 @@ static void bms_poll_step(uint32_t now) {
       break;
     }
 
-    // Retry timeout: lost packs get full BMS_TIMEOUT_MS (600 ms); unknown empty addrs get 120 ms
+    // Retry timeout: lost packs get full BMS_TIMEOUT_MS (600 ms); unknown empty addrs get 120 ms;
+    // short 1..4-byte noise bursts close cleanly after 120 ms of silence instead of stalling 900 ms.
     uint32_t wait_timeout_ms = (!bg_probe_in_flight || bg_probe_is_lost) ? BMS_TIMEOUT_MS : 120U;
-    if (uart_rx_index == 0 && (now - bms_fsm_query_ms) >= wait_timeout_ms) {
+    bool no_byte_timeout = (uart_rx_index == 0 && (now - bms_fsm_query_ms) >= wait_timeout_ms);
+    bool noise_frag_timeout = (uart_rx_index > 0U && uart_rx_index < 5U &&
+                               (now - bms_fsm_last_byte_ms) >= 120U);
+    if (no_byte_timeout || noise_frag_timeout) {
       rs485_clear_errors();
       gpio_bit_reset(LED_BMS485_PORT, LED_BMS485_PIN);
       if (bg_probe_in_flight && bg_probe_is_lost) {
@@ -1333,18 +1394,14 @@ static bool bms_parse_response(uint8_t expected_addr) {
   uint16_t raw_soh = (uart_rx_buffer[49] << 8) | uart_rx_buffer[50];
   uint16_t raw_soc = (uart_rx_buffer[51] << 8) | uart_rx_buffer[52];
 
-  if (raw_voltage > 0) {
-    if (raw_voltage > agg_max_pack_v)
-      agg_max_pack_v = raw_voltage;
-    if (raw_voltage < agg_min_pack_v)
-      agg_min_pack_v = raw_voltage;
-  }
-
   uint16_t pack_max_cell_mv = 0;
   uint16_t pack_min_cell_mv = 0xFFFF;
+  uint32_t cell_sum_mv = 0;
   for (uint8_t cell = 0; cell < 15; cell++) {
     uint16_t cell_mv = ((uint16_t)uart_rx_buffer[7 + cell * 2] << 8) |
                        uart_rx_buffer[8 + cell * 2];
+    if (cell_mv > 0U)
+      cell_sum_mv += cell_mv;
     if (cell_mv > pack_max_cell_mv)
       pack_max_cell_mv = cell_mv;
     if (cell_mv > agg_max_cell_mv)
@@ -1353,6 +1410,16 @@ static bool bms_parse_response(uint8_t expected_addr) {
       pack_min_cell_mv = cell_mv;
     if (cell_mv > 0 && cell_mv < agg_min_cell_mv)
       agg_min_cell_mv = cell_mv;
+  }
+  // Fallback if single glitch zeroes r0 (total V) while cell voltages are valid
+  if (raw_voltage == 0U && cell_sum_mv > 0U) {
+    raw_voltage = (uint16_t)((cell_sum_mv + 5U) / 10U);
+  }
+  if (raw_voltage > 0) {
+    if (raw_voltage > agg_max_pack_v)
+      agg_max_pack_v = raw_voltage;
+    if (raw_voltage < agg_min_pack_v)
+      agg_min_pack_v = raw_voltage;
   }
 
   // Multi-sensor temperature tracking:
@@ -1375,8 +1442,18 @@ static bool bms_parse_response(uint8_t expected_addr) {
     if (pack_t_min > 500.0f || (float)t_amb < pack_t_min) pack_t_min = (float)t_amb;
   }
   if (data_bytes >= 70) {
-    bool ambient_is_cold =
-        (t_amb >= -40 && t_amb <= 1) || (t_cell_max >= -40 && t_cell_max <= 1);
+    int8_t min_nz_ntc = 127;
+    for (uint8_t k = 0; k < 4; k++) {
+      int8_t ts = (int8_t)uart_rx_buffer[69 + k];
+      if (ts >= -40 && ts <= 120 && ts != 0 && ts < min_nz_ntc) {
+        min_nz_ntc = ts;
+      }
+    }
+    // Accept 0 °C cell readings whenever aggregate or any sibling NTC is near cold (< +6/+8 °C),
+    // catching a single 0 °C edge cell while still filtering unused 0-filled slots in warm rooms.
+    bool ambient_is_cold = (t_amb >= -40 && t_amb <= 6) ||
+                           (t_cell_max >= -40 && t_cell_max <= 8) ||
+                           (min_nz_ntc <= 6);
     for (uint8_t k = 0; k < 4; k++) {
       int8_t ts = (int8_t)uart_rx_buffer[69 + k];
       if (ts >= -40 && ts <= 120 && (ts != 0 || ambient_is_cold)) {
@@ -1623,9 +1700,11 @@ static bool bms_parse_response(uint8_t expected_addr) {
     pack_discharge_ok = false;
 
   // Hardware fatal error or emergency pack protection (0x6FBD includes 0x0001 Pack OV).
+  // Soft preventive PCB derating (85..89 C without r27 bit 0x0080) clamps CCL/DCL to 5.0 A without marking MOS open.
+  bool mos_ot_hard = ((reg_protect & 0x0080U) != 0U) || (pcb_temp_valid && t_pcb >= 90);
   bool pack_phys_emerg = (pack_max_cell_mv >= 3650U) ||
                          (pack_min_cell_mv != 0xFFFFU && pack_min_cell_mv <= CELL_DISCHARGE_STOP_MV);
-  bool pack_prot = ((reg_protect & 0x6FBDU) != 0U) || fatal_reg_error || pack_phys_emerg || p_mos_ot;
+  bool pack_prot = ((reg_protect & 0x6FBDU) != 0U) || fatal_reg_error || pack_phys_emerg || mos_ot_hard;
   if (pack_prot) {
     sweep_any_pack_protect = true;
   }
@@ -2055,6 +2134,15 @@ static void bms_aggregate_data(void) {
   // Tolerate up to ~5 s of BMS processing lag during hardware cell balancing without flapping bms_pack_count
   uint8_t active_pack_count = 0;
   uint16_t expected_mask = (fast_poll_enabled && fast_poll_mask != 0) ? fast_poll_mask : pack_ever_seen_mask;
+  bool any_pack_alive = (sweep_seen_mask != 0U);
+  if (!any_pack_alive) {
+    for (uint8_t j = 0; j < 16U; j++) {
+      if ((expected_mask & (1U << j)) && pack_telem[j].online && pack_miss_count[j] < 6U) {
+        any_pack_alive = true;
+        break;
+      }
+    }
+  }
   for (uint8_t i = 0; i < 16; i++) {
     if (sweep_seen_mask & (1 << i)) {
       pack_ever_seen_mask |= (1 << i);
@@ -2065,7 +2153,9 @@ static void bms_aggregate_data(void) {
     } else if (expected_mask & (1 << i)) {
       if (pack_miss_count[i] < 255)
         pack_miss_count[i]++;
-      if (pack_miss_count[i] <= 6) {
+      // Only drop a timed-out pack (>6 misses) when at least one sibling stays alive;
+      // if all packs went silent together, hold telemetry until comm_timeout_ms triggers Fail-Closed.
+      if (pack_miss_count[i] <= 6 || !any_pack_alive) {
         if (pack_telem[i].online)
           active_pack_count++;
       } else {
@@ -2398,11 +2488,13 @@ static void bms_aggregate_data(void) {
   }
 
   // Slew Rate Limiter for charge_current_limit:
-  // Immediate protective clamping whenever any safety ceiling drops target_ccl,
-  // while keeping smooth ramp-down (-5 A/sweep) for benign config shifts and soft-start/ramp-up (+2.5 A/sweep).
+  // Immediate protective clamping whenever any safety ceiling, derating, imbalance warn, or DIP5 drops target_ccl,
+  // while keeping smooth ramp-down (-5 A/sweep) for manual DIP4 shifts and soft-start/ramp-up (+2.5 A/sweep).
   bool protective_cut = (charge_packs < prev_charge_packs) ||
                         bank_charge_asymmetry_clamp || bank_mos_ot_protect ||
-                        charge_hot_derate ||
+                        charge_cold_derate || charge_warm_derate || charge_hot_derate ||
+                        (bank_pack_v_delta_10mv > PACK_V_DELTA_WARN_10MV) ||
+                        ((dip_applied_code & DIP_FORCED_BALANCE_MASK) != 0) ||
                         (agg_max_cell_mv >= BAL_PRE_TAPER_CELL_MV);
   if (charge_current_limit > target_ccl &&
       ((target_ccl == 0 && (charge_packs == 0 || charge_cell_ov_inhibit ||
@@ -2490,7 +2582,7 @@ static void bms_uart_rx_drain(uint32_t now) {
         bms_fsm_state == BMS_FSM_WAIT_WAKEUP_RESP) {
       while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET) {
         uint8_t byte = (uint8_t)usart_data_receive(USART0);
-        pcs_mirror_push(byte);
+        pcs_mirror_push_ex(byte, uart_rx_index == 0U);
         if (uart_rx_index < sizeof(uart_rx_buffer)) {
           uart_rx_buffer[uart_rx_index++] = byte;
         } else {
@@ -2520,8 +2612,13 @@ static bool send_can_std(uint32_t id, const uint8_t *data, uint8_t len) {
     uint32_t t = millis();
     bms_uart_rx_drain(t);
     pcs_poll_service(t);
-    if (t - wait_start >= 5)
+    if (t - wait_start >= 5) {
+      // Abort stalled mailboxes so stale limits do not burst out on cable reconnect
+      can_transmission_stop(DEYE_CAN, CAN_MAILBOX0);
+      can_transmission_stop(DEYE_CAN, CAN_MAILBOX1);
+      can_transmission_stop(DEYE_CAN, CAN_MAILBOX2);
       return false; // скриньки зайняті (немає ACK) — кидати кадр і перервати пачку
+    }
   }
 
   can_transmit_message_struct tx_msg;
@@ -2824,15 +2921,15 @@ static void send_all_frames(void) {
   }
 
   // Enforce real battery safety limits and failsafe SOC priority OVER any test case
-  if (charge_temp_inhibit || charge_cell_ov_inhibit || bank_sc_protect) {
+  if (charge_temp_inhibit || charge_cell_ov_inhibit || pack_imbalance_inhibit || bank_sc_protect) {
     tx_ccl = 0;
     tx_req_flags &= (uint8_t)~(0x80U | 0x08U);
   }
-  if (discharge_cell_uv_inhibit || discharge_temp_inhibit || bank_sc_protect) {
+  if (discharge_cell_uv_inhibit || discharge_temp_inhibit || pack_imbalance_inhibit || bank_sc_protect) {
     tx_dcl = 0;
     tx_req_flags &= (uint8_t)~0x40U;
   }
-  if (bank_sc_protect) {
+  if (bank_sc_protect || pack_imbalance_inhibit) {
     tx_soc = 0;
   } else if (charge_temp_inhibit && !bms_is_discharging(1.0f)) {
     tx_soc = 100;
@@ -2925,7 +3022,7 @@ static void send_all_frames(void) {
 
     memset(data, 0, 8);
     uint8_t norm_cnt = 0, no_chg_cnt = 0, no_dsg_cnt = 0;
-    uint8_t lost_cnt = 0;
+    uint8_t lost_cnt = 0, online_cnt = 0;
     uint16_t pend_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
     for (uint8_t i = 0; i < 16U; i++) {
       if (pend_lost & (1U << i))
@@ -2934,11 +3031,14 @@ static void send_all_frames(void) {
     if (bms_data_valid) {
       for (uint8_t i = 0; i < 16U; i++) {
         if (pack_telem[i].online) {
-          if (!pack_telem[i].protect_active)
+          online_cnt++;
+          bool eff_chg = !pack_telem[i].protect_active && pack_effective_charge_ok(&pack_telem[i]);
+          bool eff_dsg = !pack_telem[i].protect_active && pack_effective_discharge_ok(&pack_telem[i]);
+          if (eff_chg && eff_dsg)
             norm_cnt++;
-          if (!pack_effective_charge_ok(&pack_telem[i]))
+          if (!eff_chg)
             no_chg_cnt++;
-          if (!pack_effective_discharge_ok(&pack_telem[i]))
+          if (!eff_dsg)
             no_dsg_cnt++;
         }
       }
@@ -2949,7 +3049,9 @@ static void send_all_frames(void) {
     data[1] = no_chg_cnt;
     data[2] = no_dsg_cnt;
     data[3] = lost_cnt;
-    data[4] = bms_pack_count;
+    data[4] = (bms_data_valid && (uint8_t)(online_cnt + lost_cnt) > 0U)
+                  ? (uint8_t)(online_cnt + lost_cnt)
+                  : bms_pack_count;
     can_ok = can_ok && send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8);
 
     memset(data, 0, 8);
@@ -3098,7 +3200,7 @@ static void send_all_frames(void) {
 
   memset(data, 0, 8);
   uint8_t norm_cnt = 0, no_chg_cnt = 0, no_dsg_cnt = 0;
-  uint8_t lost_cnt = 0;
+  uint8_t lost_cnt = 0, online_cnt = 0;
   uint16_t pend_lost = (uint16_t)(lost_pack_mask & (uint16_t)(~fast_poll_mask));
   for (uint8_t i = 0; i < 16U; i++) {
     if (pend_lost & (1U << i))
@@ -3107,11 +3209,14 @@ static void send_all_frames(void) {
   if (bms_data_valid) {
     for (uint8_t i = 0; i < 16U; i++) {
       if (pack_telem[i].online) {
-        if (!pack_telem[i].protect_active)
+        online_cnt++;
+        bool eff_chg = !pack_telem[i].protect_active && pack_effective_charge_ok(&pack_telem[i]);
+        bool eff_dsg = !pack_telem[i].protect_active && pack_effective_discharge_ok(&pack_telem[i]);
+        if (eff_chg && eff_dsg)
           norm_cnt++;
-        if (!pack_effective_charge_ok(&pack_telem[i]))
+        if (!eff_chg)
           no_chg_cnt++;
-        if (!pack_effective_discharge_ok(&pack_telem[i]))
+        if (!eff_dsg)
           no_dsg_cnt++;
       }
     }
@@ -3122,7 +3227,9 @@ static void send_all_frames(void) {
   data[1] = no_chg_cnt;
   data[2] = no_dsg_cnt;
   data[3] = lost_cnt;
-  data[4] = bms_pack_count;
+  data[4] = (bms_data_valid && (uint8_t)(online_cnt + lost_cnt) > 0U)
+                ? (uint8_t)(online_cnt + lost_cnt)
+                : bms_pack_count;
   can_ok = can_ok && send_can_std(CAN_ID_DEYE_PACK_COUNT, data, 8);
 
   memset(data, 0, 8);
@@ -3136,7 +3243,7 @@ static void send_all_frames(void) {
   }
 #else
   static const uint8_t brand[8] = {'P', 'Y', 'L', 'O', 'N', 0, 0, 0};
-  send_can_std(CAN_ID_BRAND, brand, 8);
+  can_ok = can_ok && send_can_std(CAN_ID_BRAND, brand, 8);
 #endif
 
   can_led_off_ms = millis() + 100; // keep the LED on briefly after TX

@@ -1508,8 +1508,10 @@ class BmsBus:
         cell_temps = [t for t in sensors[:4] if -40 <= t <= 120]
         t_avg = parsed.get("temp_avg")
         if len(sensors) >= 2 and any(s == 0 for s in sensors[:4]):
-            actually_cold = ((t_avg is not None and t_avg <= 1)
-                             or (t_max is not None and t_max <= 1))
+            nz = [t for t in cell_temps if t != 0]
+            actually_cold = ((t_avg is not None and t_avg <= 6)
+                             or (t_max is not None and t_max <= 8)
+                             or (bool(nz) and min(nz) <= 6))
             if not actually_cold:
                 cell_temps = [t for t in cell_temps if t != 0]
         if t_avg is not None and -40 <= t_avg <= 120:
@@ -4942,6 +4944,11 @@ def selftest() -> int:
     real_zero_p["temp_avg"] = 1
     real_zero_p["temp_sensors"] = [0, 0, 1, 1, 5, 5]
     assert tb._alarm_signature(real_zero_p)[-1] is True, "real 0C cold reading when temp_avg<=1 must trigger cold alarm"
+    edge_zero_p = decode_regs(regs)
+    edge_zero_p["temp_max"] = 4
+    edge_zero_p["temp_avg"] = 3
+    edge_zero_p["temp_sensors"] = [0, 4, 4, 4, 10, 10]
+    assert tb._alarm_signature(edge_zero_p)[-1] is True, "single 0C edge cell with +3C avg must trigger cold alarm"
     # Zero-voltage cell keeps exact slot index (#1..#15) aligned with balance bits
     zregs = list(regs)
     zregs[36] = 15
